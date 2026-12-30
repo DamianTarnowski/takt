@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Puts Takt in front of any speech-to-text service behind ISpeechToTextClient (Microsoft.Extensions.AI): takes what browsers and phones record, turns away what is too long before anything is paid, does not send silence, cuts long recordings at pauses, sends the parts at once and joins the text with the right times. No FFmpeg, no native code.</Description>
+    <PackageTags>audio;speech-to-text;whisper;transcription;microsoft-extensions-ai;ISpeechToTextClient;webm;m4a;chunking;silence;nativeaot</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- ISpeechToTextClient is still marked as experimental. -->
+    <NoWarn>$(NoWarn);MEAI001</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.AI" />
+    <ProjectReference Include="../Takt/Takt.csproj" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+</Project>

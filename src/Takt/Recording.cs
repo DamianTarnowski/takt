@@ -39,7 +39,21 @@ public static class Recording
     /// Reads at most one byte over <see cref="RecordingLimits.MaxBytes"/> from the stream and processes what came. Decoding is CPU work
     /// done without yielding; the caller decides how many recordings run at once.
     /// </summary>
-    public static async Task<RecordingResult> ProcessAsync(Stream content, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
+    public static Task<RecordingResult> ProcessAsync(Stream content, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default) =>
+        ProcessAsync(content, null, request, limits, ct);
+
+    /// <summary>
+    /// Reads the stream as <see cref="ProcessAsync(Stream, RecordingRequest?, RecordingLimits?, CancellationToken)"/> does and cuts the
+    /// recording as <see cref="Split"/> does.
+    /// </summary>
+    /// <exception cref="ArgumentException">The request itself makes no sense, or a part would be shorter than 5 seconds. A bad file never throws.</exception>
+    public static Task<RecordingResult> SplitAsync(Stream content, TimeSpan longestPart, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(longestPart, TimeSpan.FromSeconds(5));
+        return ProcessAsync(content, longestPart, request, limits, ct);
+    }
+
+    private static async Task<RecordingResult> ProcessAsync(Stream content, TimeSpan? longestPart, RecordingRequest? request, RecordingLimits? limits, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(content);
         request ??= RecordingRequest.Speech;
@@ -68,7 +82,7 @@ public static class Recording
         {
             ArrayPool<byte>.Shared.Return(chunk);
         }
-        return Process(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), request, limits, ct);
+        return Process(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), longestPart, request, limits, ct);
     }
 
     private static RecordingResult.Rejected? CheckStart(ReadOnlySpan<byte> data, RecordingLimits limits)

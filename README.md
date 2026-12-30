@@ -53,6 +53,31 @@ if (Recording.Split(bytes, longestPart: TimeSpan.FromMinutes(10)) is RecordingRe
 
 The parts are about equally long and together they are the whole recording, sample by sample. In our test on 22 minutes of Polish speech Whisper wrote them down as well as the whole recording (6.1 to 6.9% of wrong words against 6.6 to 7.5%). Cutting every 25 or 50 seconds without looking gave between 6.4 and 13.1%.
 
+## With Microsoft.Extensions.AI
+
+The package `Takt.AI` puts all of this in front of any speech-to-text service behind `ISpeechToTextClient`, with one line:
+
+```csharp
+using Takt.AI;
+
+ISpeechToTextClient client = new OpenAIClient(key).GetAudioClient("gpt-transcribe").AsISpeechToTextClient()
+    .AsBuilder()
+    .UseTakt(new() { Limits = new() { MaxDuration = TimeSpan.FromHours(2) } })
+    .Build();
+
+var response = await client.GetTextAsync(request.Body, new() { SpeechLanguage = "pl" });
+```
+
+- **What browsers and phones record goes straight in.** The service gets 16 kHz mono WAV without the silence at both ends.
+- **Nothing is paid for silence.** A silent recording gives an empty text, and silent parts of a long one are left out. Nothing is sent for a recording that is too long or damaged either: that ends in a `RecordingRejectedException` with the reason.
+- **A long recording goes in parts,** cut at pauses, by default at most 10 minutes long and four at a time. The text comes back in order, with times counted from the beginning of the recording that came in.
+- **`GetStreamingTextAsync` gives the beginning before the end is done.** When a part fails, all the text before it is already there.
+- **`response.GetTaktReport()`** tells how much sound was sent, which is what services charge for, whether the recording was complete, and what the service answered for every part.
+
+A recording of 9.6 minutes from a browser, through `gpt-transcribe`: 18 s whole, 15 s in parts of a minute four at a time, 7 s ten at a time, with 3.7, 4.6 and 4.4% of wrong words. So cut short only when you are in a hurry.
+
+`ISpeechToTextClient` is still marked as experimental (`MEAI001`). Do not pass on the content type of the original, because the service gets another file.
+
 ## Voice messages and voice assistants
 
 People press the button before they speak and let it go after. `TrimSilence` cuts that off, down to a quarter of a second, and `Start` says how much went:
