@@ -83,6 +83,8 @@ In the whole second recording Whisper left out one passage of 25 words, though t
 
 **`TrimSilence`** made these 60 recordings 9.8% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
 
+**A simple way of reducing the sampling rate does no harm** to speech models. Browser code often takes the mean of every two or three samples to get from 44.1 to 16 kHz, which lets high frequencies through as noise. 194 Polish recordings from [the MC speech dataset](https://huggingface.co/datasets/czyzi0/the-mc-speech-dataset) and [PWr AZON](https://huggingface.co/datasets/czyzi0/pwr-azon-speech-dataset), clean and with white noise 10 dB below the voice, 3,846 words, one run: `gemini-3.5-transcribe` got 11.3% of the words wrong after the mean and 10.9% after a proper filter, `gpt-transcribe` 5.1% and 5.2%. Both differences are within chance. So a recording made that way does not have to be made again; a good filter still costs nothing, and Takt has one.
+
 FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30 dB and with libopus to 80.
 
 ### When nobody speaks
