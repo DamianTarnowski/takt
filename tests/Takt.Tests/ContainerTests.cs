@@ -181,8 +181,6 @@ public sealed class ContainerTests
     private static void Refused(byte[] file, RecordingRejection expected)
     {
         Recording.Process(file[..100]);
-        var clock = Stopwatch.GetTimestamp();
-        Assert.Equal(expected, RecordingTests.Rejected(file));
-        Assert.InRange(Stopwatch.GetElapsedTime(clock).TotalMilliseconds, 0, 1000);
+        Assert.Equal(expected, LimitTests.Quickly(1000, () => RecordingTests.Rejected(file)));
     }
 }

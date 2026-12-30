@@ -45,25 +45,56 @@ public abstract record RecordingResult
     /// <param name="Source">What came in.</param>
     public sealed record Done(byte[] Bytes, RecordingOutput Output, TimeSpan Duration, bool Complete, double LoudestDb, RecordingInfo Source) : RecordingResult
     {
+        /// <summary>Where it begins in the source: more than zero when <see cref="RecordingRequest.TrimSilence"/> cut something off.</summary>
+        public TimeSpan Start { get; init; }
+
         /// <summary>Content type to store and serve the file with.</summary>
-        public string ContentType => Output switch
-        {
-            RecordingOutput.Flac => "audio/flac",
-            RecordingOutput.Opus => "audio/ogg",
-            _ => "audio/wav",
-        };
+        public string ContentType => TypeOf(Output);
 
         /// <summary>File name extension with the dot. Some speech-to-text services go by it.</summary>
-        public string Extension => Output switch
-        {
-            RecordingOutput.Flac => ".flac",
-            RecordingOutput.Opus => ".ogg",
-            _ => ".wav",
-        };
+        public string Extension => ExtensionOf(Output);
+    }
+
+    /// <summary>The finished recording in several files, cut at pauses. Only <see cref="Recording.Split"/> returns it.</summary>
+    /// <param name="Parts">The files in order, at least one, without gaps and repetitions.</param>
+    /// <param name="Output">Their format.</param>
+    /// <param name="Duration">How long all of them play.</param>
+    /// <param name="Complete">False when the source was cut short or damaged and this is what could be read.</param>
+    /// <param name="Source">What came in.</param>
+    public sealed record Split(IReadOnlyList<RecordingPart> Parts, RecordingOutput Output, TimeSpan Duration, bool Complete, RecordingInfo Source) : RecordingResult
+    {
+        /// <summary>Content type to store and serve the files with.</summary>
+        public string ContentType => TypeOf(Output);
+
+        /// <summary>File name extension with the dot. Some speech-to-text services go by it.</summary>
+        public string Extension => ExtensionOf(Output);
     }
 
     /// <summary>The file was turned away.</summary>
     /// <param name="Reason">Why, for the program.</param>
     /// <param name="Message">Why, for the log.</param>
     public sealed record Rejected(RecordingRejection Reason, string Message) : RecordingResult;
+
+    private static string TypeOf(RecordingOutput output) => output switch
+    {
+        RecordingOutput.Flac => "audio/flac",
+        RecordingOutput.Opus => "audio/ogg",
+        RecordingOutput.Pcm => "audio/pcm",
+        _ => "audio/wav",
+    };
+
+    private static string ExtensionOf(RecordingOutput output) => output switch
+    {
+        RecordingOutput.Flac => ".flac",
+        RecordingOutput.Opus => ".ogg",
+        RecordingOutput.Pcm => ".pcm",
+        _ => ".wav",
+    };
 }
+
+/// <summary>One file of a recording cut at pauses.</summary>
+/// <param name="Bytes">The encoded file, without metadata.</param>
+/// <param name="Start">Where it begins in the source. Add it to the times that speech-to-text gives.</param>
+/// <param name="Duration">How long it plays.</param>
+/// <param name="LoudestDb">As in <see cref="RecordingResult.Done.LoudestDb"/>. A part below about −60 has nothing to transcribe.</param>
+public sealed record RecordingPart(byte[] Bytes, TimeSpan Start, TimeSpan Duration, double LoudestDb);

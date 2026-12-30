@@ -46,6 +46,12 @@ public enum RecordingOutput
 
     /// <summary>Opus in an Ogg file: small, for storing and playing back.</summary>
     Opus,
+
+    /// <summary>
+    /// Bare 16-bit little-endian samples without a header, for programs that take samples: realtime voice APIs or a speech model in the
+    /// same process. The receiver has to know the rate and the number of channels.
+    /// </summary>
+    Pcm,
 }
 
 /// <summary>What to make of the recording. Metadata such as titles, device names and places is always removed.</summary>
@@ -65,6 +71,12 @@ public sealed record RecordingRequest
 
     /// <summary>Bits a second for Opus, from 6,000 to 256,000. The other formats ignore it.</summary>
     public int Bitrate { get; init; } = 32_000;
+
+    /// <summary>
+    /// Whether to cut off the silence before the first sound and after the last one, except for a quarter of a second. Off by default.
+    /// What is silence follows from the recording itself, and in a noisy place nothing is cut. It needs memory for the sound twice.
+    /// </summary>
+    public bool TrimSilence { get; init; }
 
     internal void Validate()
     {

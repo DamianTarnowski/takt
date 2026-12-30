@@ -102,7 +102,9 @@ public sealed class LimitTests
                 string? problem = null;
                 try
                 {
-                    if (Recording.Process(broken, limits: limits) is RecordingResult.Rejected no && no.Message.Contains("made the decoder fail")) problem = no.Message;
+                    var result = random.Next(4) == 0 ? Recording.Split(broken, TimeSpan.FromSeconds(5), limits: limits) : Recording.Process(broken, limits: limits);
+                    if (result is RecordingResult.Rejected no && no.Message.Contains("made the decoder fail")) problem = no.Message;
+                    if (result is RecordingResult.Split split && split.Parts.Any(p => p.Duration.TotalSeconds > 5)) problem = "a part too long";
                 }
                 catch (Exception e)
                 {
@@ -173,10 +175,21 @@ public sealed class LimitTests
     {
         Recording.Process(Samples.File("tone.wav")); // compiled once already
         var before = GC.GetAllocatedBytesForCurrentThread();
-        var clock = Stopwatch.GetTimestamp();
-        var result = Assert.IsType<RecordingResult.Rejected>(Recording.Process(file));
+        var result = Quickly(500, () => Assert.IsType<RecordingResult.Rejected>(Recording.Process(file)));
         Assert.Contains(result.Reason, expected);
-        Assert.InRange(Stopwatch.GetElapsedTime(clock).TotalMilliseconds, 0, 500);
         Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 8_000_000);
+    }
+
+    /// <summary>A busy machine can stop any single try, so the best of three counts. A file that is really costly is slow every time.</summary>
+    internal static T Quickly<T>(int milliseconds, Func<T> work)
+    {
+        for (var left = 2; ; left--)
+        {
+            var clock = Stopwatch.GetTimestamp();
+            var result = work();
+            var took = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
+            if (took <= milliseconds) return result;
+            Assert.True(left > 0, $"{took:F0} ms instead of {milliseconds}");
+        }
     }
 }

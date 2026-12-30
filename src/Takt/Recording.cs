@@ -9,7 +9,22 @@ public static class Recording
 
     /// <summary>Checks the file against the limits, then decodes, mixes, resamples and encodes it.</summary>
     /// <exception cref="ArgumentException">The request itself makes no sense. A bad file never throws.</exception>
-    public static RecordingResult Process(ReadOnlyMemory<byte> data, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
+    public static RecordingResult Process(ReadOnlyMemory<byte> data, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default) =>
+        Process(data, null, request, limits, ct);
+
+    /// <summary>
+    /// Does the same as <see cref="Process(ReadOnlyMemory{byte}, RecordingRequest?, RecordingLimits?, CancellationToken)"/>, but returns
+    /// files that play no longer than <paramref name="longestPart"/>, as <see cref="RecordingResult.Split"/>. The cuts fall in pauses.
+    /// Services for speech-to-text limit the size of one file, and several parts can be transcribed at once.
+    /// </summary>
+    /// <exception cref="ArgumentException">The request itself makes no sense, or a part would be shorter than 5 seconds. A bad file never throws.</exception>
+    public static RecordingResult Split(ReadOnlyMemory<byte> data, TimeSpan longestPart, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(longestPart, TimeSpan.FromSeconds(5));
+        return Process(data, longestPart, request, limits, ct);
+    }
+
+    private static RecordingResult Process(ReadOnlyMemory<byte> data, TimeSpan? longestPart, RecordingRequest? request, RecordingLimits? limits, CancellationToken ct)
     {
         request ??= RecordingRequest.Speech;
         request.Validate();
@@ -18,7 +33,7 @@ public static class Recording
         limits.Validate();
         if (CheckStart(data.Span, limits) is { } no) return no;
         var track = Track.Read(data.Span, limits.MaxDuration, keepPackets: true);
-        return Refusal(track, limits) ?? Engine.Process(data, track, request, limits, ct);
+        return Refusal(track, limits) ?? Engine.Process(data, track, request, limits, longestPart, ct);
     }
 
     /// <summary>

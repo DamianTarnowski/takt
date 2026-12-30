@@ -9,7 +9,7 @@ Takt is a small library for recordings uploaded by users, written in plain C#. S
 5. **We do not write our own Opus, AAC or MP3 decoder.** OneAudio does it, and its objects are created only in `Codecs.cs`.
 6. **FFmpeg is the judge**, with `-c:a libopus` for Opus: its built-in Opus decoder differs from the reference one. For AAC encode with `-aac_pns 0`, because that noise is random. In `src` there is no trace of FFmpeg.
 7. Write down every measurement, also when it is bad.
-8. The scope is narrow: no video, effects, playback, tags or streaming output.
+8. The scope is narrow: no video, effects, playback, tags, neural models or echo cancellation. Live sound only as bare PCM.
 9. No recordings of real people in the repository, synthetic voices of others included.
 
 ## Tests

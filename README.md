@@ -23,7 +23,7 @@ else if (result is RecordingResult.Rejected no) log.LogWarning("{Reason}: {Messa
 | Ogg | Opus, Vorbis, FLAC | Firefox, WhatsApp, Telegram |
 | MP3, FLAC, WAV | | everything else |
 
-It writes 16-bit WAV, FLAC or Opus, at any rate from 8 to 192 kHz, mono or stereo.
+It writes 16-bit WAV, FLAC, Opus or bare PCM samples, at any rate from 8 to 192 kHz, mono or stereo.
 
 Not supported: ALAC, AMR, WMA, bare AAC without a container, A-law and other compressed WAV, AAC with more than two channels, video.
 
@@ -41,6 +41,38 @@ var result = await Recording.ProcessAsync(request.Body,
 if (RecordingInfo.TryRead(bytes, out var info)) Console.WriteLine($"{info.Codec}, {info.Duration}, complete: {info.Complete}");
 ```
 
+## Long recordings
+
+Services for speech-to-text limit the size of a file; 25 MB of 16 kHz WAV is 13 minutes. `Split` returns parts no longer than you ask for and cuts them in pauses, not in the middle of a word:
+
+```csharp
+if (Recording.Split(bytes, longestPart: TimeSpan.FromMinutes(10)) is RecordingResult.Split split)
+    foreach (var part in split.Parts)
+        if (part.LoudestDb > -60) await Transcribe(part.Bytes, startsAt: part.Start);
+```
+
+The parts are about equally long and together they are the whole recording, sample by sample. In our test on 22 minutes of Polish speech Whisper wrote them down as well as the whole recording (6.1 to 6.9% of wrong words against 6.6 to 7.5%). Cutting every 25 or 50 seconds without looking gave between 6.4 and 13.1%.
+
+## Voice messages and voice assistants
+
+People press the button before they speak and let it go after. `TrimSilence` cuts that off, down to a quarter of a second, and `Start` says how much went:
+
+```csharp
+var result = Recording.Process(bytes, new() { TrimSilence = true, Output = RecordingOutput.Pcm, SampleRate = 24_000 });
+```
+
+What counts as silence follows from the recording itself, because people are recorded at levels that differ by 30 dB. In a noisy place nothing is cut. `RecordingOutput.Pcm` gives samples without a header, for realtime APIs and models in the same process.
+
+Live sound does not come as a file but in pieces of 20 to 100 ms. `PcmResampler` changes their rate on the way to a speech model and back. It adds about 2.5 ms, allocates nothing after the first pieces and does not mind a piece that ends in the middle of a sample:
+
+```csharp
+var toModel = new PcmResampler(48_000, 24_000);      // one for each direction of each conversation
+await socket.SendAsync(toModel.Process(piece).ToArray(), ...);
+if (toModel.LevelDb > -45) StopTalking();            // the user cuts in
+```
+
+Takt has no neural voice detection and no echo cancellation. Both would bring native libraries or models with them.
+
 ## Measurements
 
 Laptop with an i7-12700H, to 16 kHz mono WAV. FFmpeg 8.0.1 is started as a process, as applications usually do it.
@@ -57,7 +89,7 @@ Laptop with an i7-12700H, to 16 kHz mono WAV. FFmpeg 8.0.1 is started as a proce
 
 Short files as a NativeAOT program, long ones on the ordinary runtime. Times vary with the load of the machine. **For long recordings FFmpeg is 1.5 to 3 times faster**; for voice messages starting it costs more than the work.
 
-Before resampling the sound agrees with FFmpeg to 99–113 dB for AAC, MP3, Vorbis and mono Opus (libopus), 86 dB for stereo Opus, and exactly for FLAC. Whisper wrote the same words from the output of both, for seven files with one Polish text.
+Before resampling the sound agrees with FFmpeg to 99–113 dB for AAC, MP3, Vorbis and mono Opus (libopus), 86 dB for stereo Opus, and exactly for FLAC. Whisper wrote exactly the same text from the output of both for 60 of 60 recordings of real Polish speech.
 
 ## How much of it is ours
 
