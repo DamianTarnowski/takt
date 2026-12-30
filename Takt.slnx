@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Takt/Takt.csproj" />
+  <Project Path="tests/Takt.Tests/Takt.Tests.csproj" />
+</Solution>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Safe handling of user-uploaded recordings for .NET, without FFmpeg: measures how long a file really plays before decoding it, enforces limits, and returns 16 kHz mono WAV, FLAC or Opus ready for speech-to-text. Reads WebM, MP4/M4A, Ogg, MP3, FLAC and WAV. No native code.</Description>
+    <PackageTags>audio;speech-to-text;whisper;transcription;opus;webm;m4a;aac;mp3;ffmpeg;upload;nativeaot</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="RecursiveAI.OneAudio" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" Visible="false" />
+    <InternalsVisibleTo Include="Takt.Tests" />
+    <InternalsVisibleTo Include="Takt.Bench" />
+  </ItemGroup>
+</Project>

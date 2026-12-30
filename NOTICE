@@ -1,0 +1,17 @@
+Takt
+Copyright 2026 Damian Tarnowski
+
+The container readers, the length measurement and the resampler are written from
+the public specifications listed in AGENTS.md.
+
+OneAudio
+--------
+Decoding, and encoding to FLAC and Opus, is done by the package
+RecursiveAI.OneAudio (https://github.com/recursive-ai-oss/oneaudio-csharp),
+available under the MIT licence or the Apache License 2.0. It is a dependency;
+none of its source code is included here.
+
+Patents
+-------
+AAC is covered by patents in some countries. This licence grants no rights to
+them.
