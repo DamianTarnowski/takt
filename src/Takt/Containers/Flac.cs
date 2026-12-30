@@ -44,13 +44,15 @@ internal static class Flac
             at += 4 + (data[at + 1] << 16 | data[at + 2] << 8 | data[at + 3]);
         }
         var end = data.Length;
-        if (end - at >= 128 && data[^128..].StartsWith("TAG"u8)) end -= 128;
+        // An ID3v1 tag may follow. The same three letters can also be sound, so it is one only when a whole block ends there.
+        var tag = end - at >= 128 && data[^128..].StartsWith("TAG"u8) ? end - 128 : -1;
         long frames = 0, expected = -1;
         // The block that must be there, and another beginning seen since. When the first turns out to be broken, the second takes its place.
         Block block = default, doubt = default;
         var (open, doubted) = (false, false);
         for (; at <= end; at++)
         {
+            if (at == tag && open && (block.Sum == 0 || (doubted && doubt.Sum == 0))) end = tag;
             if (at == end || (data[at] == 0xFF && ReadBlock(data[at..end], info, out _, out _, out _)))
             {
                 var whole = open && block.Sum == 0;

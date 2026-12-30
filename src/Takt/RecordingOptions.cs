@@ -12,8 +12,8 @@ public sealed record RecordingLimits
     public int MaxBytes { get; init; } = 64 * 1024 * 1024;
 
     /// <summary>
-    /// Longest accepted recording, by what it really plays. A file of a few megabytes can hold many hours of silence. One hour of
-    /// 16 kHz mono WAV takes 115 MB.
+    /// Longest accepted recording, by the sound that is really there and has to be decoded, also when an edit list leaves a part of it out.
+    /// A file of a few megabytes can hold many hours of silence. One hour of 16 kHz mono WAV takes 115 MB.
     /// </summary>
     public TimeSpan MaxDuration { get; init; } = TimeSpan.FromHours(1);
 

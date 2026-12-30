@@ -29,7 +29,7 @@ public sealed class LimitTests
         BinaryPrimitives.WriteUInt32BigEndian(file.AsSpan(sizes + 8), uint.MaxValue);
         var groups = file.AsSpan().IndexOf("stsc"u8) + 4;
         BinaryPrimitives.WriteUInt32BigEndian(file.AsSpan(groups + 12), uint.MaxValue);
-        Cheap(file, RecordingRejection.TooLong, RecordingRejection.Damaged);
+        Cheap(file, RecordingRejection.UnsupportedCodec); // the edit list does not fit so many packets
     }
 
     [Fact]

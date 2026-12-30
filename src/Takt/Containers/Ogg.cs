@@ -117,12 +117,22 @@ internal static class Ogg
     }
 
     /// <summary>
-    /// Another Opus stream after the first. Any decoder takes mono and stereo packets alike, so the number of channels of the first stream
-    /// is kept. With more channels than two it has to be the same.
+    /// Another Opus stream after the first. Any decoder takes mono and stereo packets alike, so when one of them is in stereo, all are read
+    /// as stereo. With more channels than two the number has to be the same.
     /// </summary>
     private static bool GoOn(byte[] head, Track track)
     {
-        if ((head[18] | track.Setup[18]) == 0) head[9] = track.Setup[9];
+        if ((head[18] | track.Setup[18]) == 0)
+        {
+            if (head[9] > track.Setup[9])
+            {
+                // Happens once at most, because there are no more than two.
+                (track.Setup[9], track.Channels) = (head[9], head[9]);
+                foreach (var packet in track.Packets)
+                    if (packet.Header && track.Joined.GetBuffer().AsSpan(packet.Offset, packet.Length) is var other && other.StartsWith("OpusHead"u8)) other[9] = head[9];
+            }
+            head[9] = track.Setup[9];
+        }
         if (head[9] != track.Setup[9]) return false;
         if (!track.KeepsPackets) return true;
         track.Packets.Add(track.Join(head, 0, header: true));

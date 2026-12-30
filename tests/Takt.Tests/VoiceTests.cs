@@ -15,16 +15,7 @@ public sealed class VoiceTests
         var random = new Random(5);
         var frames = (int)((before + speech + after) * Rate);
         var file = new byte[44 + frames * 2 * channels];
-        "RIFF"u8.CopyTo(file); "WAVEfmt "u8.CopyTo(file.AsSpan(8)); "data"u8.CopyTo(file.AsSpan(36));
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(4), file.Length - 8);
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(16), 16);
-        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(20), 1);
-        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(22), (short)channels);
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(24), Rate);
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(28), Rate * 2 * channels);
-        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(32), (short)(2 * channels));
-        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(34), 16);
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(40), file.Length - 44);
+        Samples.WavHeader(file, Rate, channels);
         var (tone, noise) = (Math.Pow(10, loud / 20) * Math.Sqrt(2), Math.Pow(10, room / 20) * Math.Sqrt(3));
         for (var i = 0; i < frames; i++)
         {
@@ -97,6 +88,27 @@ public sealed class VoiceTests
         void Put(int at, int value) => BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + at * 2), (short)value);
     }
 
+    [Theory, InlineData(0.2), InlineData(0.35)]
+    public void A_short_answer_is_cut_out_as_well(double speech)
+    {
+        var done = RecordingTests.Done(Message(2, speech, 2, -12, -65), new() { TrimSilence = true });
+        Assert.Equal((1.75, speech + 0.5), (done.Start.TotalSeconds, done.Duration.TotalSeconds), (a, b) => Math.Abs(a.Item1 - b.Item1) < 0.021 && Math.Abs(a.Item2 - b.Item2) < 0.041);
+    }
+
+    [Fact]
+    public void A_whistle_that_the_result_cannot_hold_does_not_count()
+    {
+        // A quiet tone of 1 kHz and then a loud one of 12 kHz, which is gone at 16 kHz.
+        var file = new byte[44 + 4 * 48_000 * 2];
+        Samples.WavHeader(file, 48_000);
+        for (var i = 0; i < 48_000; i++)
+        {
+            BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + (48_000 + i) * 2), (short)(80 * Math.Sin(i * Math.Tau / 48)));
+            BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + (3 * 48_000 + i) * 2), (short)(32_000 * Math.Sin(i * Math.Tau / 4 + 0.7)));
+        }
+        Assert.Equal(0.75, RecordingTests.Done(file, new() { TrimSilence = true }).Start.TotalSeconds, 0.021);
+    }
+
     [Fact]
     public void A_word_at_the_very_end_is_heard()
     {
@@ -105,6 +117,11 @@ public sealed class VoiceTests
         var split = Assert.IsType<RecordingResult.Split>(Recording.Split(Message(8.295, 0.08, 0, -12, -200), TimeSpan.FromSeconds(6)));
         Assert.InRange(split.Parts[^1].LoudestDb, -14, -12);
         Assert.Equal(-120, split.Parts[0].LoudestDb);
+        // At this rate a hundredth of a second is no whole number of samples, and the last hundred would fall off the end.
+        var file = new byte[44 + 44_100 * 2];
+        Samples.WavHeader(file, 22_050);
+        for (var i = 44_000; i < 44_100; i++) BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + i * 2), (short)(i % 2 == 0 ? 16_384 : -16_384));
+        Assert.InRange(RecordingTests.Done(file, new() { SampleRate = null }).LoudestDb, -20.5, -19);
     }
 
     [Fact]

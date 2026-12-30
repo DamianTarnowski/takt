@@ -21,15 +21,21 @@ internal static class Engine
             // Twice through the recording, because what counts as silence is known only at its end, and the sound itself would take much memory.
             using var first = Sound.Open(data, track, request.Channels, limits, 0, long.MaxValue, out var no);
             if (first is null) return no!;
-            var silence = new Silence(first.Rate, request.Channels);
-            for (var sound = first.Read(ct); !sound.IsEmpty; sound = first.Read(ct)) silence.Add(sound);
+            // Judged by what will come out: a whistle of 12 kHz is not there any more at a rate of 16 kHz.
+            var rate = Math.Min(first.Rate, Rate(request, first.Rate));
+            var silence = new Silence(rate, request.Channels);
+            var resampler = first.Rate == rate ? null : new Resampler(first.Rate, rate, request.Channels);
+            for (var sound = first.Read(ct); !sound.IsEmpty; sound = first.Read(ct)) silence.Add(resampler is null ? sound : resampler.Process(sound));
             if (first.Refusal(track, limits) is { } refusal) return refusal;
-            (from, to) = silence.Around(first.Played);
+            if (resampler is not null)
+                for (var rest = resampler.Flush(); !rest.IsEmpty; rest = resampler.Flush()) silence.Add(rest);
+            var (begin, end) = silence.Around();
+            (from, to) = ((long)Math.Round(begin * first.Rate), (long)Math.Min(first.Played, Math.Round(end * first.Rate)));
         }
         using (var source = Sound.Open(data, track, request.Channels, limits, from, to, out var no))
         {
             if (source is null) return no!;
-            var rate = request.Output == RecordingOutput.Opus ? 48_000 : Math.Clamp(request.SampleRate ?? source.Rate, 8_000, 192_000);
+            var rate = Rate(request, source.Rate);
             var expected = to == long.MaxValue ? track.Info.Duration.TotalSeconds : (to - from) / (double)source.Rate;
             var start = TimeSpan.FromSeconds(from / (double)source.Rate);
             using var output = new PartWriter(request, rate, expected, longestPart?.TotalSeconds, Math.Max(16 << 20, 64L * data.Length), start);
@@ -48,6 +54,8 @@ internal static class Engine
                 : new RecordingResult.Split(parts, request.Output, output.Duration, track.Complete, track.Info) { SampleRate = rate };
         }
     }
+
+    private static int Rate(RecordingRequest request, int source) => request.Output == RecordingOutput.Opus ? 48_000 : Math.Clamp(request.SampleRate ?? source, 8_000, 192_000);
 
     /// <summary>The decoded sound with the wanted number of channels, without what the file or we ask to leave out.</summary>
     private sealed class Sound : IDisposable
@@ -101,9 +109,10 @@ internal static class Engine
                 }
                 catch (Exception e) when (IsBadFile(e))
                 {
-                    // A broken packet takes only itself. Where the decoder reads the file alone, we cannot know what it would do next.
+                    // A broken packet takes only itself. Where the decoder reads the file alone, we cannot know what it would do next. And
+                    // in an edited recording all that follows would move, so that something that was cut out could come back.
                     _broken = e;
-                    if (_track.Packets.Count == 0 || ++_failures > MostFailures) return default;
+                    if (_track.Packets.Count == 0 || _track.Parts.Count > 0 || ++_failures > MostFailures) return default;
                     continue;
                 }
                 if (read <= 0) return default;
@@ -208,7 +217,8 @@ internal sealed class Level(int rate, int channels)
         }
     }
 
-    public double Decibels => Of(_steps >= _last.Length || _steps * _step + _count == 0 ? _loudest : (_last.Sum() + _sum) / (_steps * _step + _count));
+    /// <summary>The end that does not fill a step counts together with the steps before it.</summary>
+    public double Decibels => Of(Math.Max(_loudest, (_last.Sum() + _sum) / Math.Max(1, Math.Min(_steps, _last.Length) * _step + _count)));
 
     public static double Of(double power) => power <= 1e-12 ? -120 : Math.Round(Math.Min(0, 10 * Math.Log10(power)), 1);
 }

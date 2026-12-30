@@ -67,12 +67,25 @@ In the whole second recording Whisper left out one passage of 25 words, though t
 
 **Loudness does not matter to Whisper,** so Takt does not even it out. The same 60 recordings, wrong words: 6.4% as they were, 6.1% brought to one level, 7.3% made 30 dB quieter. The first two differ by 3 words of 1069.
 
-**`TrimSilence`** made these 60 recordings 11.6% shorter. What it cut was silence and single clicks of 10 to 20 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
+**`TrimSilence`** made these 60 recordings 8.6% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
 
 FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30 dB and with libopus to 80.
 
 ## Broken and hostile files
 
-13.8 million randomly damaged files went through our readers and 160,000 through everything, decoding included, without one exception, on Windows and Linux.
+15 million randomly damaged files went through our readers and 160,000 through everything, decoding included, without one exception, on Windows and Linux.
 
-**Random damage missed the worst bugs.** A review of the code found them: an MP4 whose index names the same broken packet billions of times, a million tracks in a `moov`, WebM blocks full of empty packets, and two ways around the limit of length. All are fixed. Most have a file built by hand in `ContainerTests.cs`, checked to fail on the code from before the fix. Without a test of their own: the order of fields in `esds`, the fixed way of numbering FLAC blocks, trimming limited to the length of its Ogg stream, the grace over the limit cut from 1 s to 0.1 s, and samples that are not numbers in anything but WAV.
+**A second reader is a second opinion.** In the first version OneAudio read Ogg, MP3 and FLAC files again by itself after we had measured them. Built files showed 40 cases in which that went wrong: 1,951 bytes of Ogg were measured as 3.6 seconds and came out as 58 minutes, because the decoder filled holes with silence; an MP3 whose encoder had been killed was refused; two MP3 files put together ended after the first; one broken byte took the rest of the recording with it. Now the decoder gets exactly the packets that were measured, except for Vorbis and FLAC in Ogg, and a broken packet takes only itself. The files are in `ReaderTests.cs`.
+
+The worst one was in the edit list of MP4. Some editors only mark the middle of a recording as cut out and leave the sound in the file, and Takt gave it back. It no longer does, and when packets are missing or the time table disagrees with them, so that nobody can tell what was cut out, the file is refused.
+
+What we know and leave as it is:
+
+- A pause in the times of WebM blocks or of MP4 fragments does not make a recording incomplete, because browsers write it when somebody pauses.
+- An MP4 with AAC over 48 kHz or more than two channels, and WAV with 12 or 20 bits, is refused as unsupported.
+- In fragmented MP4 with several tracks and without any places in `tfhd` and `trun` the sound cannot be found, and the file is refused. We have not seen a program that writes this.
+- Only the first sound track that is switched on is read. When we cannot read it, the file is refused, because another one may be a comment or another language, unless the file itself names it as the fallback of the first.
+- At every join of MP3 files put together, some 25 to 50 ms of silence stay that the encoder of the next one put in front. FFmpeg plays them too.
+- The limit of length counts all that has to be decoded, also what an edit list leaves out.
+
+**Random damage missed the worst bugs.** A review of the code found them: an MP4 whose index names the same broken packet billions of times, a million tracks in a `moov`, WebM blocks full of empty packets, and two ways around the limit of length. All are fixed. Most have a file built by hand in `ContainerTests.cs`, checked to fail on the code from before the fix. Without a test of their own: the order of fields in `esds`, the fixed way of numbering FLAC blocks, trimming limited to the length of its Ogg stream, the grace over the limit cut from 1 s to 0.1 s, and samples that are not numbers in anything but WAV. Later it did find one endless loop, in the search for the next cluster of a damaged WebM, on the day it was written.

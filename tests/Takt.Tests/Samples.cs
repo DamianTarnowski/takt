@@ -21,6 +21,21 @@ internal static class Samples
 
     public static short[] Sound(RecordingResult.Done wav) => MemoryMarshal.Cast<byte, short>(wav.Bytes.AsSpan(44)).ToArray();
 
+    /// <summary>Fills in the first 44 bytes of a WAV with 16-bit samples.</summary>
+    public static void WavHeader(byte[] file, int rate, int channels = 1)
+    {
+        "RIFF"u8.CopyTo(file); "WAVEfmt "u8.CopyTo(file.AsSpan(8)); "data"u8.CopyTo(file.AsSpan(36));
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(4), file.Length - 8);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(16), 16);
+        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(20), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(22), (short)channels);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(24), rate);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(28), rate * 2 * channels);
+        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(32), (short)(2 * channels));
+        BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(34), 16);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(40), file.Length - 44);
+    }
+
     /// <summary>A WebM as browsers write it, live and without a length, with the given Opus packet repeated.</summary>
     public static byte[] WebM(ReadOnlySpan<byte> packet, int count)
     {

@@ -383,8 +383,11 @@ public sealed class ReaderTests
         var six = (byte[])table.Clone();
         var setup = six.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 5;
         six[setup + 1] = (byte)(six[setup + 1] & 0x87 | 6 << 3);
-        Refused(TwoTracks(six, table, group: 0));
-        Same(TwoTracks(six, table, group: 1), 142 * 1024 / 48_000.0); // the file itself says that it is the same sound
+        Refused(TwoTracks(six, table));
+        Refused(TwoTracks(six, table, group: 1));                                     // to choose from, for example by language
+        Same(TwoTracks(six, table, group: 1, falls: true), 142 * 1024 / 48_000.0);    // the file itself says that it is the same sound
+        Same(TwoTracks(six, table, off: true), 142 * 1024 / 48_000.0);                // the first is switched off, so players play the second
+        Refused(TwoTracks(table, six, off: true));
 
         byte[] Entry(string codec) => [0xD7, 0x81, 1, 0x83, 0x81, 2, 0x86, (byte)(0x80 | codec.Length), .. System.Text.Encoding.ASCII.GetBytes(codec)];
         var webm = Samples.WebM(Silence, 10);
@@ -415,6 +418,82 @@ public sealed class ReaderTests
         Assert.Equal([.. whole[24_000..48_000], .. whole[96_000..120_000]], Samples.Sound(RecordingTests.Done(file, request)));
         // Out of order: refused, because we would have to repeat the sound.
         Refused(Mp4(packets, Description("tone.m4a"), edits: Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, 0, 0, 0, 2, .. Big(24_000), .. Big(96_000), 0, 1, 0, 0, .. Big(24_000), .. Big(0), 0, 1, 0, 0]))));
+    }
+
+    /// <summary>Times in an edit list count packets. When some of them are missing, or last longer than they play, they point at the wrong place.</summary>
+    [Fact]
+    public void What_was_cut_out_does_not_come_back_through_a_damaged_index()
+    {
+        var packets = Packets("tone.m4a");
+        var table = Description("tone.m4a");
+        byte[] Edits(params int[] numbers) => Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(numbers.Length / 3), .. numbers.SelectMany(Big)]));
+        const int Second = 48_000, One = 0x1_0000;
+        var two = Edits(Second / 2, Second / 2, One, Second / 2, 2 * Second, One);
+        var first = Edits(Second, 0, One);
+        foreach (var edits in (byte[][])[two, first])
+        {
+            Assert.Equal(1, RecordingTests.Done(Mp4(packets, table, edits: edits)).Duration.TotalSeconds, 0.001);
+            Refused(Mp4(packets, table, turn: 40, edits: edits));                                               // some are of another kind
+            Refused(Mp4([.. packets[..9], [], [], [], .. packets[9..]], table, edits: edits));                  // some are empty
+            Refused(Mp4(packets, table, edits: edits, longer: 48));                                             // the table says that they last longer
+        }
+        // The same faults without anything cut out are only faults. The padding at the end is no cut.
+        var all = Edits(packets.Count * 1024 - 1500, 1024, One);
+        Same(Mp4([.. packets[..9], [], .. packets[9..]], table, edits: all), (packets.Count * 1024 - 1500) / 48_000.0, complete: false, tolerance: 0.03);
+        Same(Mp4(packets, table, edits: Edits(packets.Count * (1024 + 48) - 1500, 1024, One), longer: 48), (packets.Count * 1024 - 1500) / 48_000.0, tolerance: 0.03);
+
+        Refused(Mp4(packets, table, edits: Edits(Second, 0, One / 2, Second, 2 * Second, One)));                 // half as fast, so half as much of it
+        Refused(Mp4(packets, table, edits: Edits(Second, 0, 2 * One)));
+    }
+
+    [Fact]
+    public void Packets_of_another_kind_in_a_fragment_are_left_out()
+    {
+        var file = Samples.File("tone-fragments.mp4");
+        Assert.True(RecordingInfo.TryRead(file, out var whole) && whole.Complete);
+        // The first fragment says that its packets are of the second kind, which nobody described.
+        var about = file.AsSpan().IndexOf("tfhd"u8) - 4;
+        var fragment = file.AsSpan().IndexOf("moof"u8) - 4;
+        var part = file.AsSpan().IndexOf("traf"u8) - 4;
+        var more = (byte[])[.. file[..(about + 16)], .. Big(2), .. file[(about + 16)..]];
+        more[about + 11] |= 2;
+        foreach (var box in (int[])[about, part, fragment]) BinaryPrimitives.WriteInt32BigEndian(more.AsSpan(box), BinaryPrimitives.ReadInt32BigEndian(more.AsSpan(box)) + 4);
+        Assert.True(RecordingInfo.TryRead(more, out var info));
+        Assert.False(info.Complete);
+        Assert.InRange(info.Duration.TotalSeconds, 0.1, whole.Duration.TotalSeconds - 0.1);
+    }
+
+    [Fact]
+    public void Stereo_after_mono_stays_stereo()
+    {
+        var left = new byte[44 + 48_000 * 4];
+        Samples.WavHeader(left, 48_000, channels: 2);
+        for (var i = 0; i < 48_000; i++) BinaryPrimitives.WriteInt16LittleEndian(left.AsSpan(44 + i * 4), (short)(8000 * Math.Sin(i * 0.05)));
+        var stereo = RecordingTests.Done(left, new() { Output = RecordingOutput.Opus, Channels = 2, Bitrate = 128_000 }).Bytes;
+        var mono = Samples.File("tone-opus.ogg");
+        var both = RecordingTests.Done([.. mono, .. mono, .. stereo], new() { Channels = 2, SampleRate = 48_000 });
+        Assert.Equal((2, true), (both.Source.Channels, both.Complete));
+        var sound = Samples.Sound(both)[^(2 * 40_000)..^(2 * 8_000)];
+        var power = new double[2];
+        for (var i = 0; i < sound.Length; i++) power[i & 1] += sound[i] * (double)sound[i];
+        Assert.InRange(power[1] / power[0], 0, 0.01);
+        Assert.Equal(RecordingTests.Done(mono).LoudestDb, RecordingTests.Done([.. mono, .. stereo]).LoudestDb, 0.3); // and mono is as loud as before
+    }
+
+    [Fact]
+    public void Sound_that_spells_a_tag_is_no_tag()
+    {
+        // One block of 63 bare samples, of which the first spell "TAG" exactly 128 bytes before the end.
+        var file = Flac(8_000, 1, [0]);
+        byte[] block = [0xFF, 0xF8, 0x60, 0x08, 0, 62];
+        block = [.. block, (byte)Sum(block, 8, 0x07), 0x02, .. "TAG"u8, .. new byte[123]];
+        var sum = Sum(block, 16, 0x8005);
+        block = [.. block, (byte)(sum >> 8), (byte)sum];
+        byte[] info = [.. file[..20], 0, 0, .. file[22..42]];
+        info[21] = 0xF0; // 16 bits
+        Assert.True("TAG"u8.SequenceEqual(block.AsSpan(block.Length - 128, 3)));
+        Same([.. info, .. block], 63 / 8000.0, 0.0001, complete: true);
+        Same([.. info, .. block, .. "TAG"u8, .. new byte[125]], 63 / 8000.0, 0.0001, complete: true);
     }
 
     /// <summary>What is measured has to be what comes out.</summary>
@@ -522,9 +601,9 @@ public sealed class ReaderTests
     }
 
     /// <summary>An MP4 with these packets in one group, or in two of which the second has the second description.</summary>
-    private static byte[] Mp4(List<byte[]> packets, byte[] description, int? turn = null, byte[]? edits = null)
+    private static byte[] Mp4(List<byte[]> packets, byte[] description, int? turn = null, byte[]? edits = null, int longer = 0)
     {
-        byte[] Whole(int place) => Movie(Box("stbl"u8, [.. description, .. Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(packets.Count), .. Big(1024)]),
+        byte[] Whole(int place) => Movie(Box("stbl"u8, [.. description, .. Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(packets.Count), .. Big(1024 + longer)]),
             .. Box("stsz"u8, [0, 0, 0, 0, 0, 0, 0, 0, .. Big(packets.Count), .. packets.SelectMany(p => Big(p.Length))]),
             .. turn is { } count ? Box("stsc"u8, [0, 0, 0, 0, .. Big(2), .. Big(1), .. Big(count), .. Big(1), .. Big(2), .. Big(packets.Count - count), .. Big(2)])
                 : Box("stsc"u8, [0, 0, 0, 0, .. Big(1), .. Big(1), .. Big(packets.Count), .. Big(1)]),
@@ -533,22 +612,28 @@ public sealed class ReaderTests
         return [.. Whole(Whole(0).Length + 8), .. Box("mdat"u8, [.. packets.SelectMany(p => p)])];
     }
 
-    /// <summary>The same packets as two tracks with these descriptions, both in one group of alternatives.</summary>
-    private static byte[] TwoTracks(byte[] first, byte[] second, byte group)
+    /// <summary>
+    /// The same packets as two tracks with these descriptions, both in one group of alternatives. The first can be switched off, or say
+    /// that the second is the same sound in a simpler codec.
+    /// </summary>
+    private static byte[] TwoTracks(byte[] first, byte[] second, byte group = 0, bool falls = false, bool off = false)
     {
         var (one, two) = (Mp4(Packets("tone.m4a"), first), Mp4(Packets("tone.m4a"), second));
-        byte[] Track(byte[] file, int more)
+        byte[] says = falls ? Box("tref"u8, Box("fall"u8, Big(2))) : [];
+        byte[] Track(byte[] file, int more, bool isFirst)
         {
             var track = Find(file, "trak"u8);
             track[8 + 8 + 35] = group;
+            if (isFirst && off) track[8 + 8 + 3] = 6;
+            if (!isFirst) track[8 + 8 + 15] = 2;
             var place = track.AsSpan().IndexOf("stco"u8) + 12;
             BinaryPrimitives.WriteInt32BigEndian(track.AsSpan(place), BinaryPrimitives.ReadInt32BigEndian(track.AsSpan(place)) + more);
-            return track;
+            return isFirst ? Box("trak"u8, [.. track[8..], .. says]) : track;
         }
-        var length = Find(two, "trak"u8).Length;
+        var length = Find(two, "trak"u8).Length + says.Length;
         var movie = Find(one, "moov"u8);
         var start = movie.AsSpan().IndexOf("trak"u8) - 4;
-        return [.. Find(one, "ftyp"u8), .. Box("moov"u8, [.. movie[8..start], .. Track(one, length), .. Track(two, length)]), .. Find(one, "mdat"u8)];
+        return [.. Find(one, "ftyp"u8), .. Box("moov"u8, [.. movie[8..start], .. Track(one, length, true), .. Track(two, length, false)]), .. Find(one, "mdat"u8)];
     }
 
     private static byte[] Movie(byte[] table, byte[]? edits = null, bool extends = false)
