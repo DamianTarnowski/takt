@@ -24,10 +24,8 @@ internal static class Mp4
         public int Broken;
         public int Usual = 960;        // frames of the last packet
         public double Missing;         // seconds of the packets that had to be left out, about
-        public double Timed;           // where the last packet ends by the clock of the file, infinity when it does not say
-        public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them
-
-        public void Lost() => Timed = Drift = double.PositiveInfinity;
+        public double Timed;           // how far the packets go by the clock of the file, as long as it says so
+        public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them, infinity when it stopped
         public long Count;             // packets named so far
         public string? Problem;        // with the edit list
     }
@@ -96,9 +94,15 @@ internal static class Mp4
         var played = Math.Max(0, track.Seconds - start);
         if (state is { EditLength: > 0, MovieScale: > 0 })
         {
-            // What is left out at the end. A few packets are the padding of the encoder, more than that somebody has cut off.
-            var cut = (state.Drift < Aside ? track.Seconds + state.Missing : state.Timed) - Math.Min(start, wanted + 0.1) - state.EditLength / (double)state.MovieScale;
-            if (!IsCertain(state) && cut > Math.Max(0.1, 4.0 * state.Usual / state.PacketRate)) { track.Unsupported(Uncertain); return; }
+            var end = (start - wanted < 0.1 ? start : wanted) + state.EditLength / (double)state.MovieScale;
+            // What is left out at the end. A few packets are the padding of the encoder, more than that somebody has cut off. The clock of a
+            // phone may also run a little faster or slower than its microphone.
+            var cut = track.Seconds + state.Missing - end;
+            if (!IsCertain(state))
+            {
+                if (Math.Max(cut, state.Timed - end) > Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100))) { track.Unsupported(Uncertain); return; }
+                if (state.Drift >= Aside) cut = state.Timed - end;
+            }
             if (cut > 0)
             {
                 played = Math.Max(0, played - cut);
@@ -182,7 +186,8 @@ internal static class Mp4
             if (box.IsEmpty || ReadTrack(box, state, track) is not null) { track.Unsupported(problem); return null; }
         }
         var edits = Find(box, "edts"u8.Tag);
-        if (!edits.IsEmpty) ReadEdits(Find(edits, "elst"u8.Tag), state, track);
+        // A wrong size of another box can hide the list. Its name is still there then, and playing everything would be a mistake.
+        if (!edits.IsEmpty || box.IndexOf("elst"u8) >= 0) ReadEdits(Find(edits, "elst"u8.Tag), state, track);
         if (state.Problem is not null) { track.Unsupported(state.Problem); return null; }
         if (state.EditStart < 0) ReadGapless(Find(movie, "udta"u8.Tag), state);
         ReadDefaults(extends, state);
@@ -437,7 +442,7 @@ internal static class Mp4
                 state.Drift = Math.Max(state.Drift, Math.Abs(state.Timed - track.Seconds - state.Missing));
                 for (; more == 0 && 16 + entry * 8 <= times.Length; entry++)
                     (more, length) = (BinaryPrimitives.ReadUInt32BigEndian(times[(8 + entry * 8)..]), BinaryPrimitives.ReadUInt32BigEndian(times[(12 + entry * 8)..]));
-                if (more == 0) state.Lost();
+                if (more == 0) state.Drift = double.PositiveInfinity;
                 else (state.Timed, more) = ((timed += length) / Math.Max(1, state.Scale), more - 1);
                 if (!AddPacket(data, offset, size, own, state, track)) return;
                 offset += size;
@@ -468,11 +473,12 @@ internal static class Mp4
             if ((flags & 16) != 0 && about.Length >= field + 4) usual = BinaryPrimitives.ReadUInt32BigEndian(about[field..]);
             var before = track.Seconds + state.Missing;
             var time = Find(box, "tfdt"u8.Tag);
-            if (time.Length < (time.Length > 0 && time[0] == 1 ? 12 : 8)) state.Lost();
+            if (time.Length < (time.Length > 0 && time[0] == 1 ? 12 : 8)) state.Drift = double.PositiveInfinity;
             else
             {
-                state.Timed = (time[0] == 1 ? BinaryPrimitives.ReadUInt64BigEndian(time[4..]) : BinaryPrimitives.ReadUInt32BigEndian(time[4..])) / (double)Math.Max(1, state.Scale);
-                state.Drift = Math.Max(state.Drift, Math.Abs(state.Timed - before));
+                var begin = (time[0] == 1 ? BinaryPrimitives.ReadUInt64BigEndian(time[4..]) : BinaryPrimitives.ReadUInt32BigEndian(time[4..])) / (double)Math.Max(1, state.Scale);
+                state.Drift = Math.Max(state.Drift, Math.Abs(begin - before));
+                state.Timed = Math.Max(state.Timed, begin);
             }
             if (!ReadRuns(box, origin, usual, own, data, state, track)) return false;
             state.Timed += track.Seconds + state.Missing - before;

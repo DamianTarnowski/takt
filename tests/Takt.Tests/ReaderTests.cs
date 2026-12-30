@@ -450,9 +450,24 @@ public sealed class ReaderTests
         var longer = Edits(Second, 0, One);
         longer[11]++;
         Refused(Mp4(packets, table, edits: longer));
+        Refused(Mp4(packets, table, edits: Edits(Second, 0, One), longer: -1024)); // a table by which nothing lasts
+        // The clock of a phone runs half a percent slower than its microphone, and the list says that all is to be played.
+        List<byte[]> many = [.. Enumerable.Repeat(packets, 10).SelectMany(p => p)];
+        Same(Mp4(many, table, edits: Edits(many.Count * 1019 - 1024, 1024, One), longer: -5), (many.Count - 1) * 1024 / 48_000.0, 0.001, complete: true);
+        // A file that was cut off while it was sent.
+        var sent = Mp4(packets, table, edits: Edits(140 * 1024, 1024, One));
+        Same(sent[..(sent.Length * 2 / 3)], complete: false);
+        // The header of Opus asks for half a second to be dropped. What is to be played still ends after the first second.
+        var opus = Description("tone-opus.mp4");
+        BinaryPrimitives.WriteUInt16BigEndian(opus.AsSpan(opus.AsSpan().IndexOf("dOps"u8) + 6), 24_000);
+        var sounds = Packets("tone-opus.mp4");
+        Same(Mp4(sounds, opus, edits: Edits(Second, 0, One), times: Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(sounds.Count), .. Big(960)])), 0.5, 0.001);
         // Fragments say when they begin.
         Same(Fragments(Edits(0, 0, One)), 3.029, 0.001, complete: true);
         Same(Fragments(Edits(1000, 0, One)), 1, 0.001, complete: true);
+        var silent = Fragments(Edits(3029, 0, One)); // or do not
+        while (silent.AsSpan().IndexOf("tfdt"u8) is var at and > 0) "free"u8.CopyTo(silent.AsSpan(at));
+        Same(silent, 3.029, 0.001, complete: true);
         static byte[] Fragments(byte[] edits)
         {
             var file = Samples.File("tone-fragments.mp4");
@@ -511,14 +526,18 @@ public sealed class ReaderTests
             if (count >= files.Length && random.Next(3) == 0) file = [.. file, .. pieces.Where(_ => random.Next(4) > 0).SelectMany(p => p)];
             else file = [.. file, .. pieces.SelectMany(p => p)];
             var spared = Spared(file);
+            var places = Enumerable.Range(0, file.Length).Where(i => !spared[i]).ToArray();
             for (var i = count < files.Length ? 0 : random.Next(1, 4); i > 0; i--)
-                if (random.Next(spared.Length) is var at && !spared[at]) file[at] = random.Next(2) == 0 ? (byte)(file[at] ^ 1 << random.Next(8)) : (byte)random.Next(256);
+            {
+                ref var value = ref file[places[random.Next(places.Length)]];
+                value = random.Next(3) switch { 0 => (byte)(value ^ 1 << random.Next(8)), 1 => 0, _ => (byte)random.Next(256) };
+            }
             var result = Recording.Process(file, new() { SampleRate = 48_000 });
             if (count < files.Length && count != 2) Assert.IsType<RecordingResult.Done>(result);
             if (result is not RecordingResult.Done done) continue;
             played++;
             var loud = Samples.Sound(done).Chunk(480).Count(c => c.Average(s => (double)s * s) > 300.0 * 300) / 100.0;
-            if (loud <= 0.15) continue;
+            if (loud <= 0.12) continue;
             if (Environment.GetEnvironmentVariable("TAKT_KEEP") is { Length: > 0 } folder) File.WriteAllBytes(Path.Combine(folder, $"back-{count}.mp4"), file);
             Assert.Fail($"{loud} s of what was cut out came back, file {count} of kind {count % files.Length}, bytes {string.Join(", ", Enumerable.Range(0, Math.Min(file.Length, whole.Length)).Where(i => file[i] != whole[i]).Select(i => $"{i}: {whole[i]:X2} to {file[i]:X2}"))}");
         }
