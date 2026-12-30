@@ -457,12 +457,18 @@ public sealed class ReaderTests
         slow[slow.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 6] = 0x08;
         Assert.True(RecordingInfo.TryRead(Mp4(packets[..20], slow, edits: Edits(3 * 16_384, 3 * 1024, One), longer: -1024), out var info)); // no decoder takes packets of 48 kHz for this
         Assert.Equal(16_384 / 16_000.0, info.Duration.TotalSeconds, 0.001);
+        Assert.True(RecordingInfo.TryRead(Mp4(packets[..3], slow, edits: Edits(3 * 512, 0, One), longer: -1024), out info)); // even when that is all there is
+        Assert.InRange(info.Duration.TotalSeconds, 0, 0.1);
         // The size of the track is wrong, so the list behind its sound lies outside. And a name with the same letters is no list.
-        var outside = EditsLast(Mp4(packets, table, edits: first));
-        Assert.Equal(1, RecordingTests.Done(outside).Duration.TotalSeconds, 0.001);
-        var size = outside.AsSpan().IndexOf("trak"u8) - 4;
-        BinaryPrimitives.WriteInt32BigEndian(outside.AsSpan(size), BinaryPrimitives.ReadInt32BigEndian(outside.AsSpan(size)) - first.Length);
-        Refused(outside);
+        foreach (var name in (string[])["Sound", "Ekstraklasa"])
+        {
+            byte[] title = Box("udta"u8, Box("name"u8, System.Text.Encoding.ASCII.GetBytes(name)));
+            var outside = EditsLast(Mp4(packets, table, edits: [.. first, .. title]));
+            Assert.Equal(1, RecordingTests.Done(outside).Duration.TotalSeconds, 0.001);
+            var size = outside.AsSpan().IndexOf("trak"u8) - 4;
+            BinaryPrimitives.WriteInt32BigEndian(outside.AsSpan(size), outside.AsSpan().IndexOf("edts"u8) - 4 - size);
+            Refused(outside);
+        }
         Same(Mp4(packets, table, edits: Box("udta"u8, Box("name"u8, "Vogelstimmen im Wald"u8))), packets.Count * 1024 / 48_000.0, 0.001, complete: true);
         // The clock of a phone runs half a percent slower than its microphone, and the list says that all is to be played.
         List<byte[]> many = [.. Enumerable.Repeat(packets, 10).SelectMany(p => p)];
@@ -483,6 +489,20 @@ public sealed class ReaderTests
         // Then only its number tells that a fragment is lost and that the last one is not what the list wants to be played.
         Assert.True(RecordingInfo.TryRead(WithoutTheSecond(Timeless(Samples.File("tone-fragments.mp4"))), out var rest));
         Refused(WithoutTheSecond(Timeless(Fragments(Edits((int)rest.Duration.TotalMilliseconds, 0, One)))));
+        // The same when the name of the second one is damaged, or of what is in it.
+        foreach (var name in (string[])["moof", "traf", "trun", "tfhd", "mfhd"])
+        {
+            var hidden = Timeless(Fragments(Edits((int)rest.Duration.TotalMilliseconds, 0, One)));
+            var second = hidden.AsSpan().IndexOf("moof"u8) + 4;
+            second += hidden.AsSpan(second).IndexOf("moof"u8);
+            hidden[second + hidden.AsSpan(second).IndexOf(System.Text.Encoding.ASCII.GetBytes(name))] ^= 1;
+            Refused(hidden);
+        }
+        // A piece of something live begins with any number, and its clock says that nothing is lost.
+        var live = Fragments(Edits(3029, 0, One));
+        for (var at = 0; live.AsSpan(at).IndexOf("mfhd"u8) is var next and >= 0; at += 4) live[(at += next) + 11] += 41;
+        Same(live, 3.029, 0.001, complete: true);
+        Refused(Timeless(live));
         static byte[] Timeless(byte[] file)
         {
             while (file.AsSpan().IndexOf("tfdt"u8) is var at and > 0) "free"u8.CopyTo(file.AsSpan(at));
@@ -541,6 +561,7 @@ public sealed class ReaderTests
             (EditsLast(Mp4([.. quiet, .. tone], table, edits: end)), []),
             InFragments([.. quiet, .. tone], end),
             InFragments([.. quiet, .. tone, .. quiet], middle),
+            InFragments([.. quiet, .. tone[..12]], end, clock: false), // refused as it is, but with a fragment less it looks as if nothing was cut
         ];
         var seconds = double.TryParse(Environment.GetEnvironmentVariable("TAKT_FUZZ"), out var given) ? given : 3;
         var seed = given > 0 ? Environment.TickCount : 1;
@@ -551,17 +572,20 @@ public sealed class ReaderTests
         {
             var (whole, pieces) = files[count % files.Length];
             var file = (byte[])whole.Clone();
-            if (count >= files.Length && random.Next(3) == 0) file = [.. file, .. pieces.Where(_ => random.Next(4) > 0).SelectMany(p => p)];
+            var lost = count >= files.Length && random.Next(3) == 0;
+            if (lost) file = [.. file, .. pieces.Where(_ => random.Next(4) > 0).SelectMany(p => p)];
             else file = [.. file, .. pieces.SelectMany(p => p)];
             var spared = Spared(file);
             var places = Enumerable.Range(0, file.Length).Where(i => !spared[i]).ToArray();
-            for (var i = count < files.Length ? 0 : random.Next(1, 4); i > 0; i--)
+            // Without a clock only one fault can be noticed: the number of a fragment tells that another one is lost, unless it is damaged too.
+            var single = count % files.Length == files.Length - 1;
+            for (var i = count < files.Length || (single && lost) ? 0 : single ? 1 : random.Next(1, 4); i > 0; i--)
             {
                 ref var value = ref file[places[random.Next(places.Length)]];
                 value = random.Next(3) switch { 0 => (byte)(value ^ 1 << random.Next(8)), 1 => 0, _ => (byte)random.Next(256) };
             }
             var result = Recording.Process(file, new() { SampleRate = 48_000 });
-            if (count < files.Length && count != 2) Assert.IsType<RecordingResult.Done>(result);
+            if (count < files.Length && count != 2 && !single) Assert.IsType<RecordingResult.Done>(result);
             if (result is not RecordingResult.Done done) continue;
             played++;
             var loud = Samples.Sound(done).Chunk(480).Count(c => c.Average(s => (double)s * s) > 300.0 * 300) / 100.0;
@@ -572,12 +596,12 @@ public sealed class ReaderTests
         Note($"{count} files, {played} of them played, seed {seed}");
         Assert.InRange(played, count / 50, count);
 
-        (byte[], byte[][]) InFragments(List<byte[]> packets, byte[] edits)
+        (byte[], byte[][]) InFragments(List<byte[]> packets, byte[] edits, bool clock = true)
         {
             var pieces = packets.Chunk(20).Select((some, i) =>
             {
                 byte[] Whole(int place) => Box("moof"u8, [.. Box("mfhd"u8, [0, 0, 0, 0, .. Big(i + 1)]), .. Box("traf"u8, [.. Box("tfhd"u8, [0, 2, 0, 0, .. Big(1)]),
-                    .. Box("tfdt"u8, [0, 0, 0, 0, .. Big(i * 20 * 1024)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(some.Length), .. Big(place), .. some.SelectMany(p => Big(p.Length))])])]);
+                    .. Box(clock ? "tfdt"u8 : "free"u8, [0, 0, 0, 0, .. Big(i * 20 * 1024)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(some.Length), .. Big(place), .. some.SelectMany(p => Big(p.Length))])])]);
                 return (byte[])[.. Whole(Whole(0).Length + 8), .. Box("mdat"u8, [.. some.SelectMany(p => p)])];
             }).ToArray();
             var empty = Box("stbl"u8, [.. table, .. Box("stts"u8, new byte[8]), .. Box("stsz"u8, new byte[12]), .. Box("stsc"u8, new byte[8]), .. Box("stco"u8, new byte[8])]);

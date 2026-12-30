@@ -25,6 +25,7 @@ internal static class Mp4
         public int Usual = 960;        // frames of the last packet
         public double Missing;         // seconds of the packets that had to be left out, about
         public long Fragment;          // number of the last one
+        public bool Alone;             // whether there is no other track, so that every fragment has to be ours
         public bool Lost;              // whether a fragment is missing or broken, and nobody knows how long it was
         public double Timed;           // how far the packets go by the clock of the file, as long as it says so
         public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them, infinity when it stopped
@@ -61,10 +62,10 @@ internal static class Mp4
             else if (name == "moof"u8.Tag && state is not null && !cut)
             {
                 fragments = true;
-                // Fragments are numbered, so we see when some are lost.
+                // Fragments are numbered, so we see when some are lost. A piece of something live begins with any number, and then its clock tells.
                 var about = Find(body, "mfhd"u8.Tag);
                 var number = about.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(about[4..]) : -1L;
-                state.Lost |= number < 0 || number > state.Fragment + 1;
+                state.Lost |= number < 0 || (number > state.Fragment + 1 && (state.Fragment > 0 || body.IndexOf("tfdt"u8) < 0));
                 state.Fragment = number;
                 if (!ReadFragment(body, at, data, state, track)) return;
             }
@@ -110,7 +111,7 @@ internal static class Mp4
                 var little = Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100));
                 if (state.Lost || Math.Max(cut, state.Timed - end) > little) { track.Unsupported(Uncertain); return; }
                 // The clock of a phone may run a little slower than its microphone, and where files were joined a packet may count for less.
-                if (state.Timed < all && state.Timed > all - little) cut = state.Timed - end;
+                if (state.Timed < all && state.Timed > all - Math.Max(1.5 * state.Usual / state.PacketRate, end / 100)) cut = state.Timed - end;
             }
             if (cut > 0)
             {
@@ -186,7 +187,7 @@ internal static class Mp4
         fragments = !extends.IsEmpty;
         var box = FindSound(movie, 0);
         if (box.IsEmpty) { track.Unsupported("no sound in it"); return null; }
-        var state = new State { MovieScale = movieScale };
+        var state = new State { MovieScale = movieScale, Alone = movie.Count("trak"u8) == 1 };
         if (ReadTrack(box, state, track) is { } problem)
         {
             // Another sound can be a comment or another language. Only when the file says that it is the same in a simpler codec, we may take it.
@@ -231,7 +232,12 @@ internal static class Mp4
     {
         if (!movie.Overlaps(box, out var at)) return false;
         var rest = movie[at..];
-        if (rest.IndexOf("trak"u8) is var end and >= 0) rest = rest[..end];
+        for (at = 4; at < rest.Length && rest[at..].IndexOf("trak"u8) is var next and >= 0; at += 4)
+        {
+            at += next;
+            // Also a name of four letters stands in words, but there it has no size before it.
+            if (BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]) is >= 8 and var size && size <= rest.Length - at + 4) { rest = rest[..at]; break; }
+        }
         for (at = 4; at + 12 <= rest.Length; at += 4)
         {
             var next = rest[at..].IndexOf("elst"u8);
@@ -486,9 +492,9 @@ internal static class Mp4
             if (!ReadBox(fragment[at..], out var name, out var header, out var size) || size > fragment.Length - at) { (track.Complete, state.Lost) = (false, true); break; }
             var box = fragment.Slice(at + header, (int)size - header);
             at += (int)size;
-            if (name != "traf"u8.Tag) continue;
+            if (name != "traf"u8.Tag) { state.Lost |= !IsKnown(name); continue; }
             var about = Find(box, "tfhd"u8.Tag);
-            if (about.Length < 8 || BinaryPrimitives.ReadInt32BigEndian(about[4..]) != state.Id) continue;
+            if (about.Length < 8 || BinaryPrimitives.ReadInt32BigEndian(about[4..]) != state.Id) { state.Lost |= about.Length < 8 || state.Alone; continue; }
             var flags = BinaryPrimitives.ReadInt32BigEndian(about);
             var field = 8;
             long origin = start;
@@ -522,7 +528,7 @@ internal static class Mp4
             if (!ReadBox(boxes[at..], out var name, out var header, out var size) || size > boxes.Length - at) { (track.Complete, state.Lost) = (false, true); break; }
             var box = boxes.Slice(at + header, (int)size - header);
             at += (int)size;
-            if (name != "trun"u8.Tag || box.Length < 8) continue;
+            if (name != "trun"u8.Tag || box.Length < 8) { state.Lost |= !IsKnown(name); continue; }
             var flags = BinaryPrimitives.ReadInt32BigEndian(box);
             long count = BinaryPrimitives.ReadUInt32BigEndian(box[4..]);
             var field = 8;
@@ -537,8 +543,17 @@ internal static class Mp4
                 if (!AddPacket(data, offset, length, own, state, track)) return track.Verdict == Verdict.Fine;
                 offset += length;
             }
+            state.Lost |= step > 0 && field < box.Length;
         }
         return true;
+    }
+
+    /// <summary>What may stand in a fragment besides the packets. Any other name can be a damaged one that hides some of them.</summary>
+    private static bool IsKnown(uint name)
+    {
+        var known = "mfhdpsshtfhdtfdtsdtpsbgpsgpdsubssaizsaiosencuuidfreeskipmetaudta"u8;
+        for (; known.Length > 0; known = known[4..]) if (known.Tag == name) return true;
+        return false;
     }
 
     /// <summary>False when there is no point in going on: the packet lies outside the file or the recording is over the limit.</summary>
