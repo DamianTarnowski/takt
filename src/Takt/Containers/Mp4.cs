@@ -24,8 +24,10 @@ internal static class Mp4
         public int Broken;
         public int Usual = 960;        // frames of the last packet
         public double Missing;         // seconds of the packets that had to be left out, about
-        public double Timed = -1;      // seconds by the time table; -1 when there is none or not all packets were found
-        public double Drift;           // the most seconds by which the table was ahead of the packets or behind them
+        public double Timed;           // where the last packet ends by the clock of the file, infinity when it does not say
+        public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them
+
+        public void Lost() => Timed = Drift = double.PositiveInfinity;
         public long Count;             // packets named so far
         public string? Problem;        // with the edit list
     }
@@ -58,7 +60,7 @@ internal static class Mp4
             }
             else if (name == "moof"u8.Tag && state is not null && !cut)
             {
-                (fragments, state.Timed) = (true, -1); // the table knows nothing about packets in fragments
+                fragments = true;
                 if (!ReadFragment(body, at, data, state, track)) return;
             }
             if (cut) break;
@@ -76,7 +78,8 @@ internal static class Mp4
             else track.Unsupported(Uncertain);
             return;
         }
-        var start = state is { EditStart: > 0, Scale: > 0 } ? state.EditStart / (double)state.Scale : 0;
+        var wanted = state is { EditStart: > 0, Scale: > 0 } ? state.EditStart / (double)state.Scale : 0;
+        var start = wanted;
         if (track.Codec == RecordingCodec.Opus)
         {
             // The pre-skip in the Opus header and the start of the edit list describe the same samples, unless someone cut the beginning off.
@@ -93,10 +96,9 @@ internal static class Mp4
         var played = Math.Max(0, track.Seconds - start);
         if (state is { EditLength: > 0, MovieScale: > 0 })
         {
-            var certain = IsCertain(state);
             // What is left out at the end. A few packets are the padding of the encoder, more than that somebody has cut off.
-            var cut = (certain || state.Timed < 0 ? track.Seconds + state.Missing : state.Timed) - start - state.EditLength / (double)state.MovieScale;
-            if (!certain && cut > Math.Max(0.1, 4.0 * state.Usual / state.PacketRate)) { track.Unsupported(Uncertain); return; }
+            var cut = (state.Drift < Aside ? track.Seconds + state.Missing : state.Timed) - Math.Min(start, wanted + 0.1) - state.EditLength / (double)state.MovieScale;
+            if (!IsCertain(state) && cut > Math.Max(0.1, 4.0 * state.Usual / state.PacketRate)) { track.Unsupported(Uncertain); return; }
             if (cut > 0)
             {
                 played = Math.Max(0, played - cut);
@@ -109,13 +111,14 @@ internal static class Mp4
         track.Trim(track.Seconds - played);
     }
 
+    private const double Aside = 0.02; // seconds, about a packet
     private const string Uncertain = "an edit list that does not fit the packets, so what was cut out cannot be told";
 
     /// <summary>
     /// Whether a time in the edit list surely points at the packet we think it does. Not when packets are missing or begin at another time
-    /// than the table says: then something that was cut out could come back.
+    /// than the clock of the file says: then something that was cut out could come back.
     /// </summary>
-    private static bool IsCertain(State state) => state is { Missing: 0, Timed: >= 0, Drift: < 0.02 };
+    private static bool IsCertain(State state) => state is { Missing: 0, Drift: < Aside };
 
     /// <summary>
     /// Several parts of the track one after another, as an editor leaves them that only marks what was cut out. What lies between them
@@ -178,7 +181,8 @@ internal static class Mp4
             box = same.Length >= 4 ? FindSound(movie, BinaryPrimitives.ReadInt32BigEndian(same)) : default;
             if (box.IsEmpty || ReadTrack(box, state, track) is not null) { track.Unsupported(problem); return null; }
         }
-        ReadEdits(Find(Find(box, "edts"u8.Tag), "elst"u8.Tag), state, track);
+        var edits = Find(box, "edts"u8.Tag);
+        if (!edits.IsEmpty) ReadEdits(Find(edits, "elst"u8.Tag), state, track);
         if (state.Problem is not null) { track.Unsupported(state.Problem); return null; }
         if (state.EditStart < 0) ReadGapless(Find(movie, "udta"u8.Tag), state);
         ReadDefaults(extends, state);
@@ -245,7 +249,6 @@ internal static class Mp4
     /// <summary>The edits that play something: where the sound starts in the track and how long it goes on.</summary>
     private static void ReadEdits(ReadOnlySpan<byte> box, State state, Track track)
     {
-        if (box.IsEmpty) return;
         if (box.Length < 8 || state.Scale == 0 || state.MovieScale == 0) { state.Problem = "a broken edit list"; return; }
         var wide = box[0] == 1;
         var step = wide ? 20 : 12;
@@ -267,6 +270,7 @@ internal static class Mp4
             parts.Add((parts.Count > 0 ? Math.Max(from, parts[^1].To) : from, to));
         }
         if (count > 0) { state.Problem = "a broken edit list"; return; }
+        if (parts.Count == 0 && box.Length > 8) { state.Problem = "an edit list that plays nothing"; return; }
         if (parts.Count == 1) parts.Clear(); // the ordinary case, which the decoder can do by itself
     }
 
@@ -430,17 +434,16 @@ internal static class Mp4
             {
                 var size = same != 0 ? same : BinaryPrimitives.ReadUInt32BigEndian(sizes[(12 + index++ * 4)..]);
                 // When this packet begins, by the table and by the packets before it.
-                state.Drift = Math.Max(state.Drift, Math.Abs(timed / Math.Max(1, state.Scale) - track.Seconds - state.Missing));
+                state.Drift = Math.Max(state.Drift, Math.Abs(state.Timed - track.Seconds - state.Missing));
                 for (; more == 0 && 16 + entry * 8 <= times.Length; entry++)
                     (more, length) = (BinaryPrimitives.ReadUInt32BigEndian(times[(8 + entry * 8)..]), BinaryPrimitives.ReadUInt32BigEndian(times[(12 + entry * 8)..]));
-                if (more > 0) (timed, more) = (timed + length, more - 1);
-                else state.Drift = double.MaxValue;
+                if (more == 0) state.Lost();
+                else (state.Timed, more) = ((timed += length) / Math.Max(1, state.Scale), more - 1);
                 if (!AddPacket(data, offset, size, own, state, track)) return;
                 offset += size;
             }
         }
         if (left > 0) track.Complete = false;
-        else if (timed > 0) state.Timed = timed / Math.Max(1, state.Scale);
     }
 
     private static bool ReadFragment(ReadOnlySpan<byte> fragment, int start, ReadOnlySpan<byte> data, State state, Track track)
@@ -463,7 +466,16 @@ internal static class Mp4
             if ((flags & 2) != 0 && about.Length >= field + 4) own = BinaryPrimitives.ReadUInt32BigEndian(about[field..]) <= 1;
             field += ((flags & 2) != 0 ? 4 : 0) + ((flags & 8) != 0 ? 4 : 0);
             if ((flags & 16) != 0 && about.Length >= field + 4) usual = BinaryPrimitives.ReadUInt32BigEndian(about[field..]);
+            var before = track.Seconds + state.Missing;
+            var time = Find(box, "tfdt"u8.Tag);
+            if (time.Length < (time.Length > 0 && time[0] == 1 ? 12 : 8)) state.Lost();
+            else
+            {
+                state.Timed = (time[0] == 1 ? BinaryPrimitives.ReadUInt64BigEndian(time[4..]) : BinaryPrimitives.ReadUInt32BigEndian(time[4..])) / (double)Math.Max(1, state.Scale);
+                state.Drift = Math.Max(state.Drift, Math.Abs(state.Timed - before));
+            }
             if (!ReadRuns(box, origin, usual, own, data, state, track)) return false;
+            state.Timed += track.Seconds + state.Missing - before;
         }
         return true;
     }
