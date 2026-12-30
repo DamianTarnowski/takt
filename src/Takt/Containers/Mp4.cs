@@ -95,13 +95,14 @@ internal static class Mp4
         if (state is { EditLength: > 0, MovieScale: > 0 })
         {
             var end = (start - wanted < 0.1 ? start : wanted) + state.EditLength / (double)state.MovieScale;
-            // What is left out at the end. A few packets are the padding of the encoder, more than that somebody has cut off. The clock of a
-            // phone may also run a little faster or slower than its microphone.
-            var cut = track.Seconds + state.Missing - end;
+            var all = track.Seconds + state.Missing;
+            // What is left out at the end. A few packets are the padding of the encoder, more than that somebody has cut off.
+            var cut = all - end;
             if (!IsCertain(state))
             {
                 if (Math.Max(cut, state.Timed - end) > Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100))) { track.Unsupported(Uncertain); return; }
-                if (state.Drift >= Aside) cut = state.Timed - end;
+                // The clock of a phone may run a little slower than its microphone. Then nothing was cut off.
+                if (state.Timed < all && state.Timed > all * 0.99) cut = state.Timed - end;
             }
             if (cut > 0)
             {
@@ -186,8 +187,7 @@ internal static class Mp4
             if (box.IsEmpty || ReadTrack(box, state, track) is not null) { track.Unsupported(problem); return null; }
         }
         var edits = Find(box, "edts"u8.Tag);
-        // A wrong size of another box can hide the list. Its name is still there then, and playing everything would be a mistake.
-        if (!edits.IsEmpty || box.IndexOf("elst"u8) >= 0) ReadEdits(Find(edits, "elst"u8.Tag), state, track);
+        if (!edits.IsEmpty || HidesEdits(movie, box)) ReadEdits(Find(edits, "elst"u8.Tag), state, track);
         if (state.Problem is not null) { track.Unsupported(state.Problem); return null; }
         if (state.EditStart < 0) ReadGapless(Find(movie, "udta"u8.Tag), state);
         ReadDefaults(extends, state);
@@ -213,6 +213,25 @@ internal static class Mp4
             if (id == 0 && found.IsEmpty) found = box;
         }
         return found;
+    }
+
+    /// <summary>
+    /// A wrong size of another box can hide the edit list, and playing everything would be a mistake then. So we look for what must be one,
+    /// from this track to the next: the name alone also stands in "Vogelstimmen".
+    /// </summary>
+    private static bool HidesEdits(ReadOnlySpan<byte> movie, ReadOnlySpan<byte> box)
+    {
+        if (!movie.Overlaps(box, out var at)) return false;
+        var rest = movie[at..];
+        if (rest.IndexOf("trak"u8) is var end and >= 0) rest = rest[..end];
+        for (at = 4; at + 12 <= rest.Length; at += 4)
+        {
+            var next = rest[at..].IndexOf("elst"u8);
+            if (next < 0 || (at += next) + 12 > rest.Length) return false;
+            long size = BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]), count = BinaryPrimitives.ReadUInt32BigEndian(rest[(at + 8)..]);
+            if (rest[at + 4] <= 1 && count > 0 && size == 16 + count * (rest[at + 4] == 1 ? 20 : 12)) return true;
+        }
+        return false;
     }
 
     private static ReadOnlySpan<byte> SampleTable(ReadOnlySpan<byte> box) => Find(Find(Find(box, "mdia"u8.Tag), "minf"u8.Tag), "stbl"u8.Tag);

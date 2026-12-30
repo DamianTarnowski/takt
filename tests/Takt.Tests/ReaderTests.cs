@@ -451,6 +451,19 @@ public sealed class ReaderTests
         longer[11]++;
         Refused(Mp4(packets, table, edits: longer));
         Refused(Mp4(packets, table, edits: Edits(Second, 0, One), longer: -1024)); // a table by which nothing lasts
+        // At 16 kHz four packets are a quarter of a second, and a table by which nothing lasts must not make padding of them.
+        var slow = Description("tone.m4a");
+        slow[slow.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 5] = 0x14; // AAC-LC, 16 kHz
+        slow[slow.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 6] = 0x08;
+        Assert.True(RecordingInfo.TryRead(Mp4(packets[..20], slow, edits: Edits(3 * 16_384, 3 * 1024, One), longer: -1024), out var info)); // no decoder takes packets of 48 kHz for this
+        Assert.Equal(16_384 / 16_000.0, info.Duration.TotalSeconds, 0.001);
+        // The size of the track is wrong, so the list behind its sound lies outside. And a name with the same letters is no list.
+        var outside = EditsLast(Mp4(packets, table, edits: first));
+        Assert.Equal(1, RecordingTests.Done(outside).Duration.TotalSeconds, 0.001);
+        var size = outside.AsSpan().IndexOf("trak"u8) - 4;
+        BinaryPrimitives.WriteInt32BigEndian(outside.AsSpan(size), BinaryPrimitives.ReadInt32BigEndian(outside.AsSpan(size)) - first.Length);
+        Refused(outside);
+        Same(Mp4(packets, table, edits: Box("udta"u8, Box("name"u8, "Vogelstimmen im Wald"u8))), packets.Count * 1024 / 48_000.0, 0.001, complete: true);
         // The clock of a phone runs half a percent slower than its microphone, and the list says that all is to be played.
         List<byte[]> many = [.. Enumerable.Repeat(packets, 10).SelectMany(p => p)];
         Same(Mp4(many, table, edits: Edits(many.Count * 1019 - 1024, 1024, One), longer: -5), (many.Count - 1) * 1024 / 48_000.0, 0.001, complete: true);
@@ -511,6 +524,7 @@ public sealed class ReaderTests
             (Mp4([.. quiet, .. tone], table, edits: end), []),
             (Mp4([.. quiet, .. tone, .. quiet], table, edits: middle), []),
             (Mp4([.. quiet, .. tone, .. quiet], table, turn: 60, edits: end), []),
+            (EditsLast(Mp4([.. quiet, .. tone], table, edits: end)), []),
             InFragments([.. quiet, .. tone], end),
             InFragments([.. quiet, .. tone, .. quiet], middle),
         ];
@@ -768,6 +782,14 @@ public sealed class ReaderTests
         var movie = Find(one, "moov"u8);
         var start = movie.AsSpan().IndexOf("trak"u8) - 4;
         return [.. Find(one, "ftyp"u8), .. Box("moov"u8, [.. movie[8..start], .. Track(one, length, true), .. Track(two, length, false)]), .. Find(one, "mdat"u8)];
+    }
+
+    /// <summary>The same file with the edit list behind the sound of its track instead of before it.</summary>
+    private static byte[] EditsLast(byte[] file)
+    {
+        var (edits, media) = (Find(file, "edts"u8), Find(file, "mdia"u8));
+        var at = file.AsSpan().IndexOf("edts"u8) - 4;
+        return [.. file[..at], .. media, .. edits, .. file[(at + edits.Length + media.Length)..]];
     }
 
     private static byte[] Movie(byte[] table, byte[]? edits = null, bool extends = false)
