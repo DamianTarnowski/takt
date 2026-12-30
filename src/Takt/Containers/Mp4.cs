@@ -62,12 +62,14 @@ internal static class Mp4
             else if (name == "moof"u8.Tag && state is not null && !cut)
             {
                 fragments = true;
-                // Fragments are numbered, so we see when some are lost. A piece of something live begins with any number, and then its clock tells.
+                // Fragments are numbered, so we see when some are lost. A piece of something live may begin with any number, if its clock begins at zero.
                 var about = Find(body, "mfhd"u8.Tag);
                 var number = about.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(about[4..]) : -1L;
-                state.Lost |= number < 0 || (number > state.Fragment + 1 && (state.Fragment > 0 || body.IndexOf("tfdt"u8) < 0));
+                state.Lost |= number < 0 || (number > state.Fragment + 1 && (state.Fragment > 0 || !BeginsAtZero(body)));
                 state.Fragment = number;
+                var count = state.Count;
                 if (!ReadFragment(body, at, data, state, track)) return;
+                state.Lost |= state.Alone && state.Count == count; // a wrong size or name hides the packets
             }
             if (cut) break;
             at += (int)size;
@@ -111,7 +113,8 @@ internal static class Mp4
                 var little = Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100));
                 if (state.Lost || Math.Max(cut, state.Timed - end) > little) { track.Unsupported(Uncertain); return; }
                 // The clock of a phone may run a little slower than its microphone, and where files were joined a packet may count for less.
-                if (state.Timed < all && state.Timed > all - Math.Max(1.5 * state.Usual / state.PacketRate, end / 100)) cut = state.Timed - end;
+                // Then the list ends where the clock ends, within the last packet, and not somewhere before.
+                if (state.Timed < all && state.Timed > end - 0.001 && state.Timed - end < state.Usual / (double)state.PacketRate) cut = state.Timed - end;
             }
             if (cut > 0)
             {
@@ -236,14 +239,15 @@ internal static class Mp4
         {
             at += next;
             // Also a name of four letters stands in words, but there it has no size before it.
-            if (BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]) is >= 8 and var size && size <= rest.Length - at + 4) { rest = rest[..at]; break; }
+            var size = BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]);
+            if (size is 1 or >= 8 && size <= rest.Length - at + 4) { rest = rest[..at]; break; }
         }
         for (at = 4; at + 12 <= rest.Length; at += 4)
         {
             var next = rest[at..].IndexOf("elst"u8);
             if (next < 0 || (at += next) + 12 > rest.Length) return false;
-            long size = BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]), count = BinaryPrimitives.ReadUInt32BigEndian(rest[(at + 8)..]);
-            if (rest[at + 4] <= 1 && count > 0 && size == 16 + count * (rest[at + 4] == 1 ? 20 : 12)) return true;
+            long length = BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]), count = BinaryPrimitives.ReadUInt32BigEndian(rest[(at + 8)..]);
+            if (rest[at + 4] <= 1 && count > 0 && length == 16 + count * (rest[at + 4] == 1 ? 20 : 12)) return true;
             if (at >= 8 && rest[(at - 8)..].StartsWith("edts"u8)) return true;
         }
         return false;
@@ -485,6 +489,12 @@ internal static class Mp4
         if (left > 0) track.Complete = false;
     }
 
+    private static bool BeginsAtZero(ReadOnlySpan<byte> fragment)
+    {
+        var time = Find(Find(fragment, "traf"u8.Tag), "tfdt"u8.Tag);
+        return time.Length >= 8 && !time[4..].ContainsAnyExcept((byte)0);
+    }
+
     private static bool ReadFragment(ReadOnlySpan<byte> fragment, int start, ReadOnlySpan<byte> data, State state, Track track)
     {
         for (var at = 0; at < fragment.Length;)
@@ -494,7 +504,7 @@ internal static class Mp4
             at += (int)size;
             if (name != "traf"u8.Tag) { state.Lost |= !IsKnown(name); continue; }
             var about = Find(box, "tfhd"u8.Tag);
-            if (about.Length < 8 || BinaryPrimitives.ReadInt32BigEndian(about[4..]) != state.Id) { state.Lost |= about.Length < 8 || state.Alone; continue; }
+            if (about.Length < 8 || BinaryPrimitives.ReadInt32BigEndian(about[4..]) != state.Id) { state.Lost |= about.Length < 8; continue; }
             var flags = BinaryPrimitives.ReadInt32BigEndian(about);
             var field = 8;
             long origin = start;

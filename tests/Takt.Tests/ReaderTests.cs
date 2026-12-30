@@ -537,6 +537,33 @@ public sealed class ReaderTests
         Refused(Mp4(packets, table, edits: Edits(Second, 0, 2 * One)));
     }
 
+    [Fact]
+    public void Joined_files_keep_their_end_and_a_lost_fragment_does_not_bring_back_what_was_cut_out()
+    {
+        var packets = Packets("tone.m4a");
+        var table = Description("tone.m4a");
+        // Three recordings one after another. The last packet of the first two counts only for the little sound in it.
+        byte[] times = Box("stts"u8, [0, 0, 0, 0, .. Big(5), .. Big(29), .. Big(1024), .. Big(1), .. Big(128), .. Big(29), .. Big(1024), .. Big(1), .. Big(128), .. Big(30), .. Big(1024)]);
+        Assert.True(RecordingInfo.TryRead(Mp4(packets[..90], table, edits: Edits(90_368, 0), times: times), out var info));
+        Assert.Equal(90 * 1024 / 48_000.0, info.Duration.TotalSeconds, 0.001);
+
+        // Six fragments of three packets at 16 kHz, where a packet is long. The list keeps fifteen, and the first fragment is lost.
+        var slow = (byte[])table.Clone();
+        var at = slow.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]);
+        (slow[at + 5], slow[at + 6]) = (0x14, 0x08); // AAC-LC, 16 kHz
+        var (movie, pieces) = InFragments(packets[..18], slow, Edits(15 * 3072, 0), size: 3, turns: 3072);
+        Assert.True(RecordingInfo.TryRead([.. movie, .. pieces.SelectMany(p => p)], out info));
+        Assert.Equal(15 * 1024 / 16_000.0, info.Duration.TotalSeconds, 0.001);
+        Assert.False(RecordingInfo.TryRead([.. movie, .. pieces[1..].SelectMany(p => p)], out _));
+
+        // The header of the second fragment says that it goes on to the end, so the packets seem to belong to it.
+        (movie, pieces) = InFragments(packets[..62], table, Edits(49 * 1024, 0), clock: false);
+        pieces[1][8 + 3] = 0;
+        Assert.False(RecordingInfo.TryRead([.. movie, .. pieces.SelectMany(p => p)], out _));
+
+        static byte[] Edits(int length, int start) => Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(1), .. Big(length), .. Big(start), .. Big(0x1_0000)]));
+    }
+
     /// <summary>
     /// Everything that was cut out is a tone here and what stays is silence, so a tone in the result is sound that came back. One to three
     /// bytes of the index are damaged at random, or a fragment is lost. The edit list itself, its name and the two time scales are left
@@ -546,23 +573,7 @@ public sealed class ReaderTests
     [Fact]
     public void What_was_cut_out_stays_out_whatever_breaks()
     {
-        byte[] nothing = [0x00, 0xC8, 0x00, 0x80, 0x23, 0x80]; // a packet of AAC with silence
-        var tone = Packets("tone.m4a")[20..90];
-        var table = Description("tone.m4a");
-        byte[] Edits(params int[] numbers) => Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(numbers.Length / 3), .. numbers.SelectMany(Big)]));
-        var quiet = Enumerable.Repeat(nothing, 50).ToList();
-        var end = Edits(48 * 1024, 1024, 0x1_0000);
-        var middle = Edits(48 * 1024, 1024, 0x1_0000, 48 * 1024, 121 * 1024, 0x1_0000);
-        (byte[] File, byte[][] Pieces)[] files =
-        [
-            (Mp4([.. quiet, .. tone], table, edits: end), []),
-            (Mp4([.. quiet, .. tone, .. quiet], table, edits: middle), []),
-            (Mp4([.. quiet, .. tone, .. quiet], table, turn: 60, edits: end), []),
-            (EditsLast(Mp4([.. quiet, .. tone], table, edits: end)), []),
-            InFragments([.. quiet, .. tone], end),
-            InFragments([.. quiet, .. tone, .. quiet], middle),
-            InFragments([.. quiet, .. tone[..12]], end, clock: false), // refused as it is, but with a fragment less it looks as if nothing was cut
-        ];
+        var files = CutOut();
         var seconds = double.TryParse(Environment.GetEnvironmentVariable("TAKT_FUZZ"), out var given) ? given : 3;
         var seed = given > 0 ? Environment.TickCount : 1;
         var random = new Random(seed);
@@ -584,50 +595,108 @@ public sealed class ReaderTests
                 ref var value = ref file[places[random.Next(places.Length)]];
                 value = random.Next(3) switch { 0 => (byte)(value ^ 1 << random.Next(8)), 1 => 0, _ => (byte)random.Next(256) };
             }
-            var result = Recording.Process(file, new() { SampleRate = 48_000 });
-            if (count < files.Length && count != 2 && !single) Assert.IsType<RecordingResult.Done>(result);
-            if (result is not RecordingResult.Done done) continue;
+            var loud = Loud(file);
+            if (count < files.Length && count != 2 && !single) Assert.NotNull(loud);
+            if (loud is null) continue;
             played++;
-            var loud = Samples.Sound(done).Chunk(480).Count(c => c.Average(s => (double)s * s) > 300.0 * 300) / 100.0;
             if (loud <= 0.12) continue;
             if (Environment.GetEnvironmentVariable("TAKT_KEEP") is { Length: > 0 } folder) File.WriteAllBytes(Path.Combine(folder, $"back-{count}.mp4"), file);
             Assert.Fail($"{loud} s of what was cut out came back, file {count} of kind {count % files.Length}, bytes {string.Join(", ", Enumerable.Range(0, Math.Min(file.Length, whole.Length)).Where(i => file[i] != whole[i]).Select(i => $"{i}: {whole[i]:X2} to {file[i]:X2}"))}");
         }
         Note($"{count} files, {played} of them played, seed {seed}");
         Assert.InRange(played, count / 50, count);
+    }
 
-        (byte[], byte[][]) InFragments(List<byte[]> packets, byte[] edits, bool clock = true)
+    /// <summary>The same, but one fault after another instead of at random: every byte of the index in a few ways, and every fragment lost.</summary>
+    [Fact]
+    public void One_fault_never_brings_back_what_was_cut_out()
+    {
+        var files = CutOut();
+        // Without the list everything is played, so a test that hears nothing then is deaf.
+        foreach (var (whole, pieces) in files)
         {
-            var pieces = packets.Chunk(20).Select((some, i) =>
-            {
-                byte[] Whole(int place) => Box("moof"u8, [.. Box("mfhd"u8, [0, 0, 0, 0, .. Big(i + 1)]), .. Box("traf"u8, [.. Box("tfhd"u8, [0, 2, 0, 0, .. Big(1)]),
-                    .. Box(clock ? "tfdt"u8 : "free"u8, [0, 0, 0, 0, .. Big(i * 20 * 1024)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(some.Length), .. Big(place), .. some.SelectMany(p => Big(p.Length))])])]);
-                return (byte[])[.. Whole(Whole(0).Length + 8), .. Box("mdat"u8, [.. some.SelectMany(p => p)])];
-            }).ToArray();
-            var empty = Box("stbl"u8, [.. table, .. Box("stts"u8, new byte[8]), .. Box("stsz"u8, new byte[12]), .. Box("stsc"u8, new byte[8]), .. Box("stco"u8, new byte[8])]);
-            return (Movie(empty, edits, extends: true), pieces);
+            byte[] bare = [.. whole, .. pieces.SelectMany(p => p)];
+            "free"u8.CopyTo(bare.AsSpan(bare.AsSpan().IndexOf("edts"u8)));
+            "free"u8.CopyTo(bare.AsSpan(bare.AsSpan().IndexOf("elst"u8)));
+            Assert.InRange(Loud(bare) ?? 0, 0.2, 1.6);
         }
-
-        // Only the index is to be damaged, without what cannot be missed or would only make noise.
-        static bool[] Spared(byte[] file)
+        var all = Environment.GetEnvironmentVariable("TAKT_FUZZ") is { Length: > 0 };
+        List<string> back = [];
+        var count = 0;
+        Parallel.For(0, files.Length, new() { MaxDegreeOfParallelism = 4 }, kind =>
         {
-            var spared = new bool[file.Length];
-            for (var at = 0; at + 8 <= file.Length;)
+            var (whole, pieces) = files[kind];
+            void Check(byte[] file, string what)
             {
-                var size = BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at));
-                if (file.AsSpan(at + 4, 4).SequenceEqual("mdat"u8)) spared.AsSpan(at, size).Fill(true);
-                at += size;
+                Interlocked.Increment(ref count);
+                if (Loud(file) is > 0.12 and var loud) lock (back) back.Add($"{loud} s, kind {kind}, {what}");
             }
-            Spare("edts"u8, 4); Spare("elst"u8, 1000); Spare("mvhd"u8, 1000); Spare("mdhd"u8, 1000);
-            foreach (var name in (string[])["stsz", "stco", "stsc", "trun", "tfhd"]) Spare(System.Text.Encoding.ASCII.GetBytes(name), 1000, 4);
-            return spared;
+            for (var i = 0; i < pieces.Length; i++) Check([.. whole, .. pieces.Where((_, at) => at != i).SelectMany(p => p)], $"without fragment {i}");
+            byte[] file = [.. whole, .. pieces.SelectMany(p => p)];
+            var spared = Spared(file);
+            // What stands before the fragments takes longer than the rest of the tests together, so it waits for the long run.
+            for (var at = all ? 0 : whole.Length; at < file.Length; at++)
+            {
+                if (spared[at]) continue;
+                var was = file[at];
+                foreach (var value in Enumerable.Range(0, 8).Select(bit => (byte)(was ^ 1 << bit)).Append((byte)0).Append((byte)255).Where(v => v != was).Distinct())
+                {
+                    file[at] = value;
+                    Check(file, $"byte {at}: {was:X2} to {value:X2}");
+                }
+                file[at] = was;
+            }
+        });
+        Note($"{count} files, {back.Count} of them wrong");
+        Assert.True(back.Count == 0, string.Join("\n", back.Take(40)));
+    }
 
-            // From the name on, or from the size before it, to the end of the box.
-            void Spare(ReadOnlySpan<byte> name, int most, int before = 0)
-            {
-                for (var at = 0; file.AsSpan(at).IndexOf(name) is var next and >= 0; at += next + 4)
-                    spared.AsSpan(at + next - before, Math.Min(most, BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at + next - 4)) - 4) + before).Fill(true);
-            }
+    /// <summary>Files in which everything that was cut out is a tone and what stays is silence, and the fragments that belong behind them.</summary>
+    private static (byte[] File, byte[][] Pieces)[] CutOut()
+    {
+        byte[] nothing = [0x00, 0xC8, 0x00, 0x80, 0x23, 0x80]; // a packet of AAC with silence
+        var loud = Packets("tone.m4a")[34..69]; // the sample has pauses, and what comes back in one would not be heard
+        List<byte[]> tone = [.. loud, .. loud];
+        var table = Description("tone.m4a");
+        byte[] Edits(params int[] numbers) => Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(numbers.Length / 3), .. numbers.SelectMany(Big)]));
+        var quiet = Enumerable.Repeat(nothing, 50).ToList();
+        var end = Edits(48 * 1024, 1024, 0x1_0000);
+        var middle = Edits(48 * 1024, 1024, 0x1_0000, 48 * 1024, 121 * 1024, 0x1_0000);
+        return
+        [
+            (Mp4([.. quiet, .. tone], table, edits: end), []),
+            (Mp4([.. quiet, .. tone, .. quiet], table, edits: middle), []),
+            (Mp4([.. quiet, .. tone, .. quiet], table, turn: 60, edits: end), []),
+            (EditsLast(Mp4([.. quiet, .. tone], table, edits: end)), []),
+            InFragments([.. quiet, .. tone], table, end),
+            InFragments([.. quiet, .. tone, .. quiet], table, middle),
+            InFragments([.. quiet, .. tone[..12]], table, end, clock: false), // refused as it is, but with a fragment less it looks as if nothing was cut
+        ];
+    }
+
+    /// <summary>How many seconds of the result are a tone, or nothing when the file is refused.</summary>
+    private static double? Loud(byte[] file) => Recording.Process(file, new() { SampleRate = 48_000 }) is RecordingResult.Done done
+        ? Samples.Sound(done).Chunk(480).Count(c => c.Average(s => (double)s * s) > 300.0 * 300) / 100.0 : null;
+
+    /// <summary>Only the index is to be damaged, without what cannot be missed or would only make noise.</summary>
+    private static bool[] Spared(byte[] file)
+    {
+        var spared = new bool[file.Length];
+        for (var at = 0; at + 8 <= file.Length;)
+        {
+            var size = BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at));
+            if (file.AsSpan(at + 4, 4).SequenceEqual("mdat"u8)) spared.AsSpan(at, size).Fill(true);
+            at += size;
+        }
+        Spare("edts"u8, 4); Spare("elst"u8, 1000); Spare("mvhd"u8, 1000); Spare("mdhd"u8, 1000);
+        foreach (var name in (string[])["stsz", "stco", "stsc", "trun", "tfhd"]) Spare(System.Text.Encoding.ASCII.GetBytes(name), 1000, 4);
+        return spared;
+
+        // From the name on, or from the size before it, to the end of the box.
+        void Spare(ReadOnlySpan<byte> name, int most, int before = 0)
+        {
+            for (var at = 0; file.AsSpan(at).IndexOf(name) is var next and >= 0; at += next + 4)
+                spared.AsSpan(at + next - before, Math.Min(most, BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at + next - 4)) - 4) + before).Fill(true);
         }
     }
 
@@ -820,6 +889,18 @@ public sealed class ReaderTests
         var movie = Find(one, "moov"u8);
         var start = movie.AsSpan().IndexOf("trak"u8) - 4;
         return [.. Find(one, "ftyp"u8), .. Box("moov"u8, [.. movie[8..start], .. Track(one, length, true), .. Track(two, length, false)]), .. Find(one, "mdat"u8)];
+    }
+
+    private static (byte[] Movie, byte[][] Pieces) InFragments(List<byte[]> packets, byte[] table, byte[] edits, bool clock = true, int size = 20, int turns = 1024)
+    {
+        var pieces = packets.Chunk(size).Select((some, i) =>
+        {
+            byte[] Whole(int place) => Box("moof"u8, [.. Box("mfhd"u8, [0, 0, 0, 0, .. Big(i + 1)]), .. Box("traf"u8, [.. Box("tfhd"u8, [0, 2, 0, 0, .. Big(1)]),
+                .. Box(clock ? "tfdt"u8 : "free"u8, [0, 0, 0, 0, .. Big(i * size * turns)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(some.Length), .. Big(place), .. some.SelectMany(p => Big(p.Length))])])]);
+            return (byte[])[.. Whole(Whole(0).Length + 8), .. Box("mdat"u8, [.. some.SelectMany(p => p)])];
+        }).ToArray();
+        var empty = Box("stbl"u8, [.. table, .. Box("stts"u8, new byte[8]), .. Box("stsz"u8, new byte[12]), .. Box("stsc"u8, new byte[8]), .. Box("stco"u8, new byte[8])]);
+        return (Movie(empty, edits, extends: true), pieces);
     }
 
     /// <summary>The same file with the edit list behind the sound of its track instead of before it.</summary>
