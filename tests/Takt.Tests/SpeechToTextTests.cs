@@ -70,12 +70,19 @@ public sealed class SpeechToTextTests
         for (var i = 0; i < Long.Length; i++) Assert.Equal(3 + i * Digit, digits[i].StartTime!.Value.TotalSeconds, 0.05);
         Assert.Equal(SpeechToTextResponseUpdateKind.SessionClose, updates[^1].Kind);
         Assert.DoesNotContain(updates[..^1], u => u.Kind == SpeechToTextResponseUpdateKind.SessionClose || u.Kind == SpeechToTextResponseUpdateKind.SessionOpen);
-        Assert.Equal(listener.Heard.TotalSeconds, updates[^1].GetTaktReport()!.Sent.TotalSeconds, 0.001);
+        var report = updates[^1].GetTaktReport()!;
+        Assert.Equal(listener.Heard.TotalSeconds, report.Sent.TotalSeconds, 0.001);
+        Assert.Equal(Spaced(Long), string.Join(' ', report.Parts.Select(p => p.Response!.Text)));
+        Assert.All(report.Parts, p => Assert.InRange(p.Response!.StartTime!.Value, TimeSpan.Zero, p.Duration));
         Assert.All(updates[..^1], u => Assert.Null(u.GetTaktReport()));
 
         var whole = updates.ToSpeechToTextResponse();
         Assert.Equal(Spaced(Long), whole.Text);
         Assert.NotNull(whole.GetTaktReport());
+        Assert.Equal(3, whole.StartTime!.Value.TotalSeconds, 0.05);
+        Assert.Equal(3 + Long.Length * Digit - Pause, whole.EndTime!.Value.TotalSeconds, 0.05);
+        Assert.Equal(listener.Calls, whole.Usage!.InputTokenCount); // it comes when a session closes
+        Assert.Null(whole.ResponseId);
     }
 
     [Fact]
@@ -86,6 +93,9 @@ public sealed class SpeechToTextTests
         var report = response.GetTaktReport()!;
         Assert.Equal(report.Parts[0].Start, response.StartTime);
         Assert.Equal(report.Parts[^1].Start + report.Parts[^1].Duration, response.EndTime);
+
+        var streamed = (await Client(listener, InShortParts).GetStreamingTextAsync(new MemoryStream(Say(Long, before: 3))).ToListAsync()).ToSpeechToTextResponse();
+        Assert.Equal((response.Text, response.StartTime, response.EndTime), (streamed.Text, streamed.StartTime, streamed.EndTime));
     }
 
     [Fact]
@@ -100,7 +110,7 @@ public sealed class SpeechToTextTests
     public async Task The_service_gets_wav_whatever_came_in(string name)
     {
         var listener = new Listener();
-        var response = await Client(listener).GetTextAsync(new MemoryStream(Samples.File(name)));
+        var response = await Client(listener, new() { SkipSilence = false }).GetTextAsync(new MemoryStream(Samples.File(name))); // steady tones
         Assert.Equal(1, listener.Calls); // which itself refuses anything but 16 kHz mono WAV
         Assert.True(RecordingInfo.TryRead(Samples.File(name), out var info));
         Assert.Equal(info, response.GetTaktReport()!.Source);
@@ -120,6 +130,9 @@ public sealed class SpeechToTextTests
         var updates = await client.GetStreamingTextAsync(new MemoryStream(Say("...."))).ToListAsync();
         Assert.True(Assert.Single(updates).GetTaktReport()!.Silent);
         Assert.Equal(0, listener.Calls);
+
+        Assert.Equal("", (await Client(listener, new() { SkipSilence = false }).GetTextAsync(new MemoryStream(Say("....")))).Text);
+        Assert.Equal(1, listener.Calls);
     }
 
     [Fact]
@@ -168,6 +181,7 @@ public sealed class SpeechToTextTests
         Assert.StartsWith(text, Spaced(Long));
         Assert.InRange(text.Length, 12, 24); // two parts of about five digits
         Assert.Equal(0, listener.Now);
+        Assert.InRange(listener.Calls, 3, 4); // those that were on their way when the third failed, and none after
     }
 
     [Fact]
@@ -190,7 +204,8 @@ public sealed class SpeechToTextTests
         var listener = new Listener();
         var asked = new SpeechToTextOptions { SpeechLanguage = "pl", ModelId = "small" };
         await Client(listener).GetTextAsync(new MemoryStream(Say("1")), asked);
-        Assert.Same(asked, listener.Asked);
+        Assert.NotSame(asked, listener.Asked); // a client may change its options, and several work at once
+        Assert.Equal(("pl", "small", null), (listener.Asked!.SpeechLanguage, listener.Asked.ModelId, listener.Asked.SpeechSampleRate));
 
         asked.SpeechSampleRate = 48_000; // what the browser recorded with
         await Client(listener).GetTextAsync(new MemoryStream(Say("1")), asked);
@@ -198,12 +213,33 @@ public sealed class SpeechToTextTests
     }
 
     [Fact]
-    public async Task What_the_service_says_about_every_part_stays_and_what_differs_does_not()
+    public async Task The_price_of_a_part_does_not_pass_for_the_price_of_the_whole()
     {
-        var response = await Client(new() { Says = call => new() { ["provider"] = "tones", ["cost"] = 0.01m * call } }, InShortParts).GetTextAsync(new MemoryStream(Say(Long)));
-        Assert.Equal("tones", response.AdditionalProperties!["provider"]);
-        Assert.False(response.AdditionalProperties.ContainsKey("cost"));
-        Assert.All(response.GetTaktReport()!.Parts, p => Assert.True(p.Response!.AdditionalProperties!.ContainsKey("cost")));
+        var client = Client(new() { Says = _ => new() { ["cost"] = 0.01m } }, InShortParts);
+        foreach (var response in new[] { await client.GetTextAsync(new MemoryStream(Say(Long))), (await client.GetStreamingTextAsync(new MemoryStream(Say(Long))).ToListAsync()).ToSpeechToTextResponse() })
+        {
+            Assert.False(response.AdditionalProperties!.ContainsKey("cost"));
+            Assert.All(response.GetTaktReport()!.Parts, p => Assert.Equal(0.01m, p.Response!.AdditionalProperties!["cost"]));
+        }
+        Assert.Equal(0.01m, (await client.GetTextAsync(new MemoryStream(Say("12")))).AdditionalProperties!["cost"]);
+        Assert.Equal(0.01m, (await client.GetStreamingTextAsync(new MemoryStream(Say("12"))).ToListAsync()).ToSpeechToTextResponse().AdditionalProperties!["cost"]);
+    }
+
+    [Fact]
+    public async Task Another_model_in_the_middle_leaves_the_name_of_the_model_open()
+    {
+        Assert.Null((await Client(new() { Model = call => call == 1 ? "spare" : "tones" }, InShortParts).GetTextAsync(new MemoryStream(Say(Long)))).ModelId);
+    }
+
+    [Fact]
+    public async Task A_recording_cut_short_is_written_down_and_the_report_says_so()
+    {
+        var half = Say(Long)[..400_000];
+        var response = await Client(new()).GetTextAsync(new MemoryStream(half));
+        Assert.False(response.GetTaktReport()!.Complete);
+        Assert.StartsWith("0 1 2 3 4 5 6 7 8 9", response.Text);
+        var strict = Client(new(), new() { Limits = new() { AcceptIncomplete = false } });
+        Assert.Equal(RecordingRejection.Incomplete, (await Assert.ThrowsAsync<RecordingRejectedException>(() => strict.GetTextAsync(new MemoryStream(half)))).Reason);
     }
 
     [Theory, InlineData("Dzień dobry.", "Co słychać?", "Dzień dobry. Co słychać?"), InlineData("One ", "two", "One two"), InlineData("one", " two", "one two"),
@@ -222,7 +258,6 @@ public sealed class SpeechToTextTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => Client(new(), new() { MaxConcurrency = 0 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Client(new(), new() { LongestPart = TimeSpan.FromSeconds(1) }));
-        Assert.Throws<ArgumentOutOfRangeException>(() => Client(new(), new() { SilenceDb = double.NaN }));
         Assert.Throws<ArgumentNullException>(() => Client(new(), new() { Limits = null! }));
     }
 
@@ -236,6 +271,7 @@ public sealed class SpeechToTextTests
         public Func<int, CancellationToken, Task> Wait { get; init; } = (_, _) => Task.CompletedTask;
         public Func<int, string>? Words { get; init; }
         public Func<int, AdditionalPropertiesDictionary>? Says { get; init; }
+        public Func<int, string> Model { get; init; } = _ => "tones";
         public bool GivesTimes { get; init; } = true;
         public TimeSpan TimesOff { get; init; }
         public int Calls { get; private set; }
@@ -251,7 +287,8 @@ public sealed class SpeechToTextTests
             var (call, digits) = await ListenAsync(audio, options, ct);
             return new(Words?.Invoke(call) ?? string.Join(' ', digits.Select(d => d.Digit)))
             {
-                ModelId = "tones",
+                ModelId = Model(call),
+                ResponseId = "answer " + call,
                 StartTime = GivesTimes && digits.Count > 0 ? digits[0].From + TimesOff : null,
                 EndTime = GivesTimes && digits.Count > 0 ? digits[^1].To + TimesOff : null,
                 Usage = new() { InputTokenCount = 1 },
@@ -266,8 +303,9 @@ public sealed class SpeechToTextTests
             if (Words is not null) yield return new(Words(call)) { Kind = SpeechToTextResponseUpdateKind.TextUpdated };
             else
                 foreach (var (digit, from, to) in digits)
-                    yield return new((from == digits[0].From ? "" : " ") + digit) { Kind = SpeechToTextResponseUpdateKind.TextUpdating, StartTime = from, EndTime = to };
-            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose };
+                    yield return new((from == digits[0].From ? "" : " ") + digit) { Kind = SpeechToTextResponseUpdateKind.TextUpdating, StartTime = GivesTimes ? from : null, EndTime = GivesTimes ? to : null };
+            // As the client of OpenAI does it: the usage comes with the end of the session and without times.
+            yield return new([new UsageContent(new() { InputTokenCount = 1 })]) { Kind = SpeechToTextResponseUpdateKind.SessionClose, ResponseId = "answer " + call, AdditionalProperties = Says?.Invoke(call) };
         }
 
         private async Task<(int Call, List<(int Digit, TimeSpan From, TimeSpan To)>)> ListenAsync(Stream audio, SpeechToTextOptions? options, CancellationToken ct)

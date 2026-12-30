@@ -5,13 +5,13 @@ Safe handling of user-uploaded recordings for .NET 10 and 11, without FFmpeg. *T
 ```csharp
 var result = Recording.Process(bytes);   // from a browser, a phone or a messenger
 
-if (result is RecordingResult.Done audio) await Transcribe(audio.Bytes);   // 16 kHz mono WAV, what Whisper wants
+if (result is RecordingResult.Done { MayHoldSpeech: true } audio) await Transcribe(audio.Bytes);   // 16 kHz mono WAV, what Whisper wants
 else if (result is RecordingResult.Rejected no) log.LogWarning("{Reason}: {Message}", no.Reason, no.Message);
 ```
 
 - **Knows how long a file plays before decoding it.** The length is counted from the packets, not taken from the header, which browsers leave empty. A 5 MB file with ten hours of silence is refused in 6 ms.
 - **A bad file is a result, not an exception.** Half a voice message is kept and marked with `Complete = false`, or refused if you prefer.
-- **Tells silence from speech** by `LoudestDb`, before you pay for a transcription and get invented words back.
+- **Knows when nobody speaks.** Whisper made up words for every one of 72 recordings of steady noise we gave it ("Thank you.", "Look."). `MayHoldSpeech` is false for silence and for noise that never changes, such as a fan, and was never false for 338 recordings of real speech. It cannot tell speech from the small sounds of a room where people move about.
 - **No process to start, nothing to install.** Plain C#, no `unsafe`, works with NativeAOT. Takt and the decoders together take 1 MB.
 
 ## What it reads
@@ -48,7 +48,7 @@ Services for speech-to-text limit the size of a file; 25 MB of 16 kHz WAV is 13 
 ```csharp
 if (Recording.Split(bytes, longestPart: TimeSpan.FromMinutes(10)) is RecordingResult.Split split)
     foreach (var part in split.Parts)
-        if (part.LoudestDb > -60) await Transcribe(part.Bytes, startsAt: part.Start);
+        if (part.MayHoldSpeech) await Transcribe(part.Bytes, startsAt: part.Start);
 ```
 
 The parts are about equally long and together they are the whole recording, sample by sample. In our test on 22 minutes of Polish speech Whisper wrote them down as well as the whole recording (6.1 to 6.9% of wrong words against 6.6 to 7.5%). Cutting every 25 or 50 seconds without looking gave between 6.4 and 13.1%.
@@ -69,10 +69,10 @@ var response = await client.GetTextAsync(request.Body, new() { SpeechLanguage = 
 ```
 
 - **What browsers and phones record goes straight in.** The service gets 16 kHz mono WAV without the silence at both ends.
-- **Nothing is paid for silence.** A silent recording gives an empty text, and silent parts of a long one are left out. Nothing is sent for a recording that is too long or damaged either: that ends in a `RecordingRejectedException` with the reason.
+- **Nothing is paid for silence or steady noise.** A recording of nothing else gives an empty text, and such parts of a long one are left out. Nothing is sent for a recording that is too long or cannot be read either: that ends in a `RecordingRejectedException` with the reason.
 - **A long recording goes in parts,** cut at pauses, by default at most 10 minutes long and four at a time. The text comes back in order, with times counted from the beginning of the recording that came in.
 - **`GetStreamingTextAsync` gives the beginning before the end is done.** When a part fails, all the text before it is already there.
-- **`response.GetTaktReport()`** tells how much sound was sent, which is what services charge for, whether the recording was complete, and what the service answered for every part.
+- **`response.GetTaktReport()`** tells how much sound was sent, which is what services charge for, whether the recording was complete or cut short, and what the service answered for every part, with all that it adds, such as the price.
 
 A recording of 9.6 minutes from a browser, through `gpt-transcribe`: 18 s whole, 15 s in parts of a minute four at a time, 7 s ten at a time, with 3.7, 4.6 and 4.4% of wrong words. So cut short only when you are in a hurry.
 

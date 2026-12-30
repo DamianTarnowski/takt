@@ -10,11 +10,13 @@ namespace Takt.AI;
 /// beginning of the recording that came in.
 /// </summary>
 /// <remarks>
-/// Silence gives an empty text and does not reach the service. A recording that breaks the limits or cannot be read ends in a
+/// Silence and steady noise give an empty text and do not reach the service. A recording that breaks the limits or cannot be read ends in a
 /// <see cref="RecordingRejectedException"/>. Do not pass on the content type of the original in the options: the service gets another file.
 /// </remarks>
 public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
 {
+    private const int MostWaiting = 10_000; // updates of one part, which are words; more only wait until the earlier parts are read
+
     private readonly TaktOptions _options;
 
     /// <summary>Puts Takt in front of <paramref name="innerClient"/>.</summary>
@@ -34,7 +36,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         await Parallel.ForEachAsync(work.ToSend, new ParallelOptions { MaxDegreeOfParallelism = _options.MaxConcurrency, CancellationToken = cancellationToken }, async (at, ct) =>
         {
             using var sound = work.Take(at);
-            var answer = await InnerClient.GetTextAsync(sound, work.Options, ct).ConfigureAwait(false);
+            var answer = await InnerClient.GetTextAsync(sound, work.OptionsForOne(), ct).ConfigureAwait(false);
             work.Parts[at] = work.Parts[at] with { Response = answer };
         }).ConfigureAwait(false);
 
@@ -44,26 +46,33 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         {
             if (part.Response is not { } answer) continue;
             seam.NextPart();
-            foreach (var content in answer.Contents) whole.Contents.Add(seam.Pass(content));
+            foreach (var content in answer.Contents)
+            {
+                if (seam.Before(content) is { } space) whole.Contents.Add(space);
+                whole.Contents.Add(content);
+            }
             if (answer.Text.Length > 0)
             {
-                whole.StartTime ??= Place(part, answer.StartTime, TimeSpan.Zero);
-                whole.EndTime = Place(part, answer.EndTime, part.Duration);
+                whole.StartTime ??= Place(part, answer.StartTime ?? TimeSpan.Zero);
+                whole.EndTime = Place(part, answer.EndTime ?? part.Duration);
             }
-            whole.ModelId ??= answer.ModelId;
-            whole.ResponseId ??= answer.ResponseId;
             if (answer.Usage is { } usage) (whole.Usage ??= new()).Add(usage);
         }
-        if (work.ToSend.Count == 1) whole.RawRepresentation = work.Parts[work.ToSend[0]].Response!.RawRepresentation;
-        whole.AdditionalProperties = Common(work.Parts);
-        whole.AdditionalProperties[TaktExtensions.Key] = work.Report();
+        if (work.ToSend.Count > 0 && work.Parts[work.ToSend[0]].Response is { } first)
+        {
+            // Another model can answer for another part when the first is busy.
+            if (work.ToSend.All(at => work.Parts[at].Response!.ModelId == first.ModelId)) whole.ModelId = first.ModelId;
+            // The rest belongs to one answer. The price of one of ten parts would pass for the price of the whole.
+            if (work.ToSend.Count == 1) (whole.ResponseId, whole.RawRepresentation, whole.AdditionalProperties) = (first.ResponseId, first.RawRepresentation, first.AdditionalProperties?.Clone());
+        }
+        (whole.AdditionalProperties ??= [])[TaktExtensions.Key] = work.Report();
         return whole;
     }
 
     /// <summary>
     /// Sends the recording and returns the text in order as it comes, so that the beginning of a long recording is there before its end is
-    /// done. When a part fails, all the text before it has already been returned. The last update has no text, only the
-    /// <see cref="TaktReport"/>.
+    /// done. When a part fails, all the text before it has already been returned. When the service gives no times, those of the part come
+    /// after its text. The last update has no text, only the <see cref="TaktReport"/>.
     /// </summary>
     /// <exception cref="RecordingRejectedException">The recording breaks the limits or cannot be read. Nothing was sent.</exception>
     public override async IAsyncEnumerable<SpeechToTextResponseUpdate> GetStreamingTextAsync(
@@ -71,36 +80,54 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
     {
         var work = await PrepareAsync(audioSpeechStream, options, cancellationToken).ConfigureAwait(false);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var ahead = new Queue<(TaktPart Part, ChannelReader<SpeechToTextResponseUpdate> Updates, Task Listening)>();
+        var ahead = new Queue<(int At, ChannelReader<SpeechToTextResponseUpdate> Updates, Task<bool> Listening)>();
         var seam = new Seam();
         try
         {
             for (var next = 0; next < work.ToSend.Count || ahead.Count > 0;)
             {
-                while (next < work.ToSend.Count && ahead.Count < _options.MaxConcurrency)
+                // Once a part has failed, there is no use in paying for those behind it.
+                while (next < work.ToSend.Count && ahead.Count < _options.MaxConcurrency && !ahead.Any(a => a.Listening is { IsCompleted: true, Result: false }))
                 {
-                    var at = work.ToSend[next++];
-                    var channel = Channel.CreateUnbounded<SpeechToTextResponseUpdate>(new() { SingleReader = true, SingleWriter = true });
-                    ahead.Enqueue((work.Parts[at], channel.Reader, ListenAsync(work.Take(at), work.Options, channel.Writer, stop.Token)));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var channel = Channel.CreateBounded<SpeechToTextResponseUpdate>(new BoundedChannelOptions(MostWaiting) { SingleReader = true, SingleWriter = true });
+                    ahead.Enqueue((work.ToSend[next], channel.Reader, ListenAsync(work.Take(work.ToSend[next]), work.OptionsForOne(), channel.Writer, stop.Token)));
+                    next++;
                 }
-                var (part, updates, _) = ahead.Peek();
+                var (at, updates, _) = ahead.Peek();
+                var part = work.Parts[at];
+                List<SpeechToTextResponseUpdate> said = [];
+                bool words = false, timed = false;
                 seam.NextPart();
                 await foreach (var update in updates.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    // The sessions with the service begin and end with every part, ours only once.
-                    if (update.Contents.Count == 0 && (update.Kind == SpeechToTextResponseUpdateKind.SessionOpen || update.Kind == SpeechToTextResponseUpdateKind.SessionClose)) continue;
+                    cancellationToken.ThrowIfCancellationRequested(); // the channel does not look while it has something to give
+                    said.Add(update);
+                    // The sessions with the service begin and end with every part, ours only once. What they carry, such as the usage, stays.
+                    var session = update.Kind == SpeechToTextResponseUpdateKind.SessionOpen || update.Kind == SpeechToTextResponseUpdateKind.SessionClose;
+                    if (session && update.Contents.Count == 0) continue;
+                    List<AIContent> contents = [];
+                    foreach (var content in update.Contents)
+                    {
+                        if (seam.Before(content) is { } space) contents.Add(space);
+                        contents.Add(content);
+                    }
+                    words |= update.Text.Length > 0;
+                    timed |= update.StartTime is not null || update.EndTime is not null;
                     yield return new()
                     {
-                        Kind = update.Kind,
-                        Contents = [.. update.Contents.Select(seam.Pass)],
-                        StartTime = Place(part, update.StartTime, TimeSpan.Zero),
-                        EndTime = Place(part, update.EndTime, part.Duration),
+                        Kind = session ? SpeechToTextResponseUpdateKind.TextUpdated : update.Kind,
+                        Contents = contents,
+                        StartTime = update.StartTime is { } from ? Place(part, from) : null,
+                        EndTime = update.EndTime is { } to ? Place(part, to) : null,
                         ModelId = update.ModelId,
-                        ResponseId = update.ResponseId,
+                        ResponseId = work.ToSend.Count == 1 ? update.ResponseId : null,
                         RawRepresentation = update.RawRepresentation,
-                        AdditionalProperties = update.AdditionalProperties,
+                        AdditionalProperties = work.ToSend.Count == 1 ? update.AdditionalProperties : null,
                     };
                 }
+                if (words && !timed) yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = part.Start, EndTime = part.Start + part.Duration };
+                work.Parts[at] = part with { Response = said.ToSpeechToTextResponse() };
                 ahead.Dequeue();
             }
             yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, AdditionalProperties = new() { [TaktExtensions.Key] = work.Report() } };
@@ -108,25 +135,28 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         finally
         {
             // Also when the caller stops reading in the middle: nothing may go on in the background, because it costs money.
-            await stop.CancelAsync().ConfigureAwait(false);
+            await stop.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await Task.WhenAll(ahead.Select(a => a.Listening)).ConfigureAwait(false);
         }
     }
 
     /// <summary>Passes on what the service says about one part. It never throws: an exception comes out where the channel is read.</summary>
-    private async Task ListenAsync(MemoryStream sound, SpeechToTextOptions? options, ChannelWriter<SpeechToTextResponseUpdate> updates, CancellationToken ct)
+    /// <returns>Whether the part went well.</returns>
+    private async Task<bool> ListenAsync(MemoryStream sound, SpeechToTextOptions? options, ChannelWriter<SpeechToTextResponseUpdate> updates, CancellationToken ct)
     {
         Exception? failure = null;
         try
         {
             using (sound)
-                await foreach (var update in InnerClient.GetStreamingTextAsync(sound, options, ct).ConfigureAwait(false)) updates.TryWrite(update);
+                await foreach (var update in InnerClient.GetStreamingTextAsync(sound, options, ct).ConfigureAwait(false))
+                    await updates.WriteAsync(update, ct).ConfigureAwait(false);
         }
         catch (Exception e)
         {
             failure = e;
         }
         updates.TryComplete(failure);
+        return failure is null;
     }
 
     private async Task<Work> PrepareAsync(Stream recording, SpeechToTextOptions? options, CancellationToken ct)
@@ -138,7 +168,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
             : Recording.ProcessAsync(recording, _options.Request, _options.Limits, ct), ct).ConfigureAwait(false);
         var (parts, info, complete, rate) = result switch
         {
-            RecordingResult.Done done => ([new(done.Bytes, done.Start, done.Duration, done.LoudestDb)], done.Source, done.Complete, done.SampleRate),
+            RecordingResult.Done done => ([new(done.Bytes, done.Start, done.Duration, done.LoudestDb) { VariationDb = done.VariationDb }], done.Source, done.Complete, done.SampleRate),
             RecordingResult.Split split => (split.Parts, split.Source, split.Complete, split.SampleRate),
             RecordingResult.Rejected no => throw new RecordingRejectedException(no.Reason, no.Message),
             _ => throw new InvalidOperationException($"Takt does not know {result.GetType().Name}."),
@@ -148,58 +178,39 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
             options = options?.Clone() ?? new();
             options.SpeechSampleRate = rate;
         }
-        return new(parts, _options.SilenceDb, info, complete, options);
+        return new(parts, _options.SkipSilence, info, complete, options);
     }
 
-    /// <summary>Counts a time from the beginning of the recording. A service that gives none, or one behind the end of the part, gets the bounds of the part.</summary>
-    private static TimeSpan Place(TaktPart part, TimeSpan? time, TimeSpan otherwise)
-    {
-        var inside = time ?? otherwise;
-        return part.Start + (inside < TimeSpan.Zero ? TimeSpan.Zero : inside > part.Duration ? part.Duration : inside);
-    }
-
-    /// <summary>
-    /// What the service says the same about every part, such as the name of the provider. What differs, such as the price of a part, would
-    /// be wrong for the whole; it is in <see cref="TaktPart.Response"/>.
-    /// </summary>
-    private static AdditionalPropertiesDictionary Common(TaktPart[] parts)
-    {
-        AdditionalPropertiesDictionary? common = null;
-        foreach (var part in parts)
-        {
-            if (part.Response is not { } answer) continue;
-            if (common is null) common = answer.AdditionalProperties?.Clone() ?? [];
-            else
-                foreach (var (key, value) in common.ToArray())
-                    if (answer.AdditionalProperties is not { } own || !own.TryGetValue(key, out var other) || !Equals(value, other)) common.Remove(key);
-        }
-        return common ?? [];
-    }
+    /// <summary>Counts a time from the beginning of the recording. Whisper may give one that lies behind the end of the part.</summary>
+    private static TimeSpan Place(TaktPart part, TimeSpan inside) => part.Start + (inside < TimeSpan.Zero ? TimeSpan.Zero : inside > part.Duration ? part.Duration : inside);
 
     /// <summary>One recording on its way to the service.</summary>
     private sealed class Work
     {
-        private readonly RecordingPart?[] _sounds;
+        private readonly byte[]?[] _sounds;
         private readonly RecordingInfo _source;
         private readonly bool _complete;
+        private readonly SpeechToTextOptions? _options;
 
-        public Work(IReadOnlyList<RecordingPart> sounds, double silenceDb, RecordingInfo source, bool complete, SpeechToTextOptions? options)
+        public Work(IReadOnlyList<RecordingPart> sounds, bool skipSilence, RecordingInfo source, bool complete, SpeechToTextOptions? options)
         {
-            (_sounds, _source, _complete, Options) = ([.. sounds], source, complete, options);
-            Parts = [.. sounds.Select(s => new TaktPart(s.Start, s.Duration, s.LoudestDb, s.LoudestDb < silenceDb))];
+            (_source, _complete, _options) = (source, complete, options);
+            Parts = [.. sounds.Select(s => new TaktPart(s.Start, s.Duration, Silent: skipSilence && !s.MayHoldSpeech))];
             ToSend = [.. Enumerable.Range(0, Parts.Length).Where(i => !Parts[i].Silent)];
+            _sounds = [.. sounds.Select((s, i) => Parts[i].Silent ? null : s.Bytes)];
         }
 
         public TaktPart[] Parts { get; }
 
         public List<int> ToSend { get; }
 
-        public SpeechToTextOptions? Options { get; }
+        /// <summary>A client may change what it gets, and several work at the same time.</summary>
+        public SpeechToTextOptions? OptionsForOne() => _options?.Clone();
 
         /// <summary>Gives the sound of a part away, so that its memory is free as soon as it has been sent.</summary>
         public MemoryStream Take(int at)
         {
-            var sound = _sounds[at]!.Bytes;
+            var sound = _sounds[at]!;
             _sounds[at] = null;
             return new(sound, writable: false);
         }
@@ -215,13 +226,13 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
 
         public void NextPart() => _open = true;
 
-        public AIContent Pass(AIContent content)
+        /// <summary>The space to put before this content, by itself, because the notes to a text count its letters.</summary>
+        public TextContent? Before(AIContent content)
         {
-            if (content is not TextContent { Text.Length: > 0 } text) return content;
-            var words = text.Text;
+            if (content is not TextContent { Text: { Length: > 0 } words }) return null;
             var tight = !_open || char.IsWhiteSpace(_last) || char.IsWhiteSpace(words[0]) || (HasNoSpaces(_last) && HasNoSpaces(words[0]));
             (_open, _last) = (false, words[^1]);
-            return tight ? text : new TextContent(" " + words) { Annotations = text.Annotations, AdditionalProperties = text.AdditionalProperties, RawRepresentation = text.RawRepresentation };
+            return tight ? null : new(" ");
         }
 
         /// <summary>Chinese and Japanese, with their punctuation.</summary>

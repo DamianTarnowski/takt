@@ -6,6 +6,7 @@ Goal: a safe front door for recordings that people upload. One call checks the f
 |---|---|
 | WebM, MP4, Ogg, MP3, FLAC and WAV: format, codec, real length, damage | ours |
 | Limits, mixing of channels, resampling, WAV writer | ours |
+| `Takt.AI`: the same in front of `ISpeechToTextClient`, with long recordings in parts | ours |
 | Decoding of Opus, AAC, MP3, Vorbis and FLAC | [OneAudio](https://github.com/recursive-ai-oss/oneaudio-csharp) |
 | Encoding to FLAC and Opus | OneAudio |
 
@@ -19,6 +20,8 @@ We do not plan our own Opus, AAC or MP3 decoder: OneAudio is managed code alread
 4. More of what phones record: AMR and ALAC, if somebody needs them.
 
 Splitting long recordings at pauses met the same condition and is in.
+
+`Takt.AI` through `gpt-transcribe`, 9.6 minutes made of 62 sentences of FLEURS, as WebM from a browser, one run each: whole 18.4 s and 3.7% of wrong words, parts of a minute four at a time 15.4 s and 4.6%, ten at a time 7.4 s and 4.4%. No passage was lost in any of them. The differences are single words and endings that need the sentence before.
 
 We stop if OneAudio itself starts to measure length before decoding and to limit it in minutes: then this library is not needed.
 
@@ -70,6 +73,33 @@ In the whole second recording Whisper left out one passage of 25 words, though t
 **`TrimSilence`** made these 60 recordings 9.8% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
 
 FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30 dB and with libopus to 80.
+
+### When nobody speaks
+
+People press the button and say nothing, and a speech model answers anyway. We sent 72 recordings of 8 seconds without speech: white noise, pink noise and the hum of the mains, from −75 to −30 dB.
+
+| | Words made up |
+|---|---|
+| Whisper (whisper.cpp) | 72 of 72: "Dziękuję." (thank you), "Zobaczcie." (look), "..." |
+| `gpt-transcribe` | 0 of 72 |
+
+So a limit of loudness does not help: the noise of an ordinary room is louder than quiet speech. What differs is how much the loudness changes. `VariationDb` compares the loudest tenth of a second with the quiet ones between 300 and 3400 Hz, because below that every room rumbles up and down.
+
+| | Smallest | Half of them | Largest |
+|---|---|---|---|
+| Pink noise, 2 to 30 s | 0.5 | 1.1 | 1.8 |
+| Speech, 338 whole recordings of FLEURS | 28.7 | | |
+| The same without silence at the ends | 16.6 | | |
+| Pieces of 2 s in which somebody speaks, 606 | 8.3 | 21 | |
+| Pieces of 1 s, 1,166 | 3.2 | 15.5 | |
+| Speech in pink noise as loud as itself, 150 | 10.5 | 15.3 | |
+| Imitated whisper, 40 | 25.7 | 38.1 | |
+| Echo of 2 s and noise as loud as speech, 40 | 6.5 | 8.6 | |
+| Compressed 10:1, 40 | 7.3 | 9.8 | |
+
+`MayHoldSpeech` says no below 3 dB, and never for a recording under a second. It lost none of the 338 recordings, at 16 and 8 kHz and as Opus. It would lose speech 10 dB quieter than the noise around it, and one word of a quarter of a second in half a minute of noise as loud as the word (some of 40). The hard cases were made from FLEURS by calculation, not recorded.
+
+**It does not help in most real rooms.** Of six rooms recorded for DEMAND (living room, laundry, corridor, office, cafeteria, car; 12 pieces of 5 s each) Whisper made up words for all 72, and `MayHoldSpeech` stopped only 4: three from the laundry and one from the car. Steps, cups and voices behind a wall change as much as speech does (1.6 to 26 dB), so no limit on this number can tell them apart without losing speech in noise. What is left is the certainty that the speech model reports itself.
 
 ## Broken and hostile files
 

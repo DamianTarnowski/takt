@@ -50,7 +50,7 @@ internal static class Engine
                 for (var rest = resampler.Flush(); !rest.IsEmpty; rest = resampler.Flush()) output.Write(rest);
             var parts = output.Finish();
             return longestPart is null
-                ? new RecordingResult.Done(parts[0].Bytes, request.Output, parts[0].Duration, track.Complete, parts[0].LoudestDb, track.Info) { SampleRate = rate, Start = start }
+                ? new RecordingResult.Done(parts[0].Bytes, request.Output, parts[0].Duration, track.Complete, parts[0].LoudestDb, track.Info) { SampleRate = rate, Start = start, VariationDb = parts[0].VariationDb }
                 : new RecordingResult.Split(parts, request.Output, output.Duration, track.Complete, track.Info) { SampleRate = rate };
         }
     }
@@ -221,6 +221,80 @@ internal sealed class Level(int rate, int channels)
     public double Decibels => Of(Math.Max(_loudest, (_last.Sum() + _sum) / Math.Max(1, Math.Min(_steps, _last.Length) * _step + _count)));
 
     public static double Of(double power) => power <= 1e-12 ? -120 : Math.Round(Math.Min(0, 10 * Math.Log10(power)), 1);
+}
+
+/// <summary>
+/// How far the loud moments stand above the quiet ones between 300 and 3400 Hz, where speech is. A fan, a hum or the hiss of a microphone
+/// always sounds the same there, while people speak in syllables and stop for breath. Below 300 Hz every room rumbles up and down.
+/// </summary>
+internal sealed class Variation(int rate, int channels)
+{
+    private readonly int _step = rate / 100;
+    private readonly Filter _low = new(rate, 300, high: true), _high = new(rate, Math.Min(3400, rate * 0.45), high: false);
+    private readonly float[] _steps = new float[10]; // hundredths of a second
+    private readonly List<float> _tenths = [];
+    private double _sum;
+    private float _loudest;
+    private int _count, _filled;
+
+    public void Add(ReadOnlySpan<float> samples)
+    {
+        for (var i = 0; i < samples.Length; i += channels)
+        {
+            var sound = 0f;
+            for (var c = 0; c < channels; c++) sound += samples[i + c];
+            var heard = _high.Next(_low.Next(sound / channels));
+            _sum += heard * heard;
+            if (++_count < _step) continue;
+            _steps[_filled++] = (float)(_sum / _step);
+            (_sum, _count) = (0, 0);
+            if (_filled < _steps.Length) continue;
+            _filled = 0;
+            _tenths.Add(_steps.Average());
+            // The fifth loudest of the ten steps: a word lasts longer than a click, which is in four of them at most.
+            Array.Sort(_steps);
+            _loudest = Math.Max(_loudest, _steps[^5]);
+        }
+    }
+
+    /// <summary>Null below one second, because a short word may fill all of it.</summary>
+    public double? Decibels
+    {
+        get
+        {
+            if (_tenths.Count < 10) return null;
+            _tenths.Sort();
+            return Math.Round(Math.Max(0, Level.Of(_loudest) - Level.Of(_tenths[_tenths.Count / 10])), 1);
+        }
+    }
+
+    /// <summary>Second order, 12 dB for every octave.</summary>
+    private sealed class Filter
+    {
+        private readonly double _b0, _b1, _a1, _a2;
+        private double _x, _y;
+
+        public Filter(int rate, double frequency, bool high)
+        {
+            var (sin, cos) = Math.SinCos(2 * Math.PI * frequency / rate);
+            var alpha = sin / Math.Sqrt(2);
+            var a0 = 1 + alpha;
+            _b0 = (high ? 1 + cos : 1 - cos) / 2 / a0;
+            _b1 = high ? -2 * _b0 : 2 * _b0;
+            (_a1, _a2) = (-2 * cos / a0, (1 - alpha) / a0);
+        }
+
+        public double Next(double sample)
+        {
+            var result = _b0 * sample + _x;
+            _x = _b1 * sample - _a1 * result + _y;
+            _y = _b0 * sample - _a2 * result;
+            // After the sound ends the filter would go on for ever with numbers so small that they are slow to calculate with.
+            if (Math.Abs(_x) < 1e-30) _x = 0;
+            if (Math.Abs(_y) < 1e-30) _y = 0;
+            return result;
+        }
+    }
 }
 
 /// <summary>Writes the finished file.</summary>

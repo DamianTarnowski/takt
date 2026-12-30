@@ -23,10 +23,10 @@ public sealed record TaktOptions
     public int MaxConcurrency { get; init; } = 4;
 
     /// <summary>
-    /// A part whose loudest tenth of a second stays below this many decibels is silence. It is not sent, because it costs money and models
-    /// make up words for it. −60 by default; speech usually reaches −30.
+    /// Whether to leave out what surely holds no speech: silence, and noise that never changes, such as a fan
+    /// (<see cref="RecordingPart.MayHoldSpeech"/>). On by default, because it costs money and Whisper makes up words for it.
     /// </summary>
-    public double SilenceDb { get; init; } = -60;
+    public bool SkipSilence { get; init; } = true;
 
     internal void Validate()
     {
@@ -34,7 +34,6 @@ public sealed record TaktOptions
         ArgumentNullException.ThrowIfNull(Request);
         if (LongestPart is { } longest) ArgumentOutOfRangeException.ThrowIfLessThan(longest, TimeSpan.FromSeconds(5), nameof(LongestPart));
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxConcurrency, 1);
-        if (!(SilenceDb <= 0)) throw new ArgumentOutOfRangeException(nameof(SilenceDb), SilenceDb, "Decibels below full scale are not above zero.");
     }
 }
 

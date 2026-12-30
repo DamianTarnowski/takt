@@ -27,6 +27,7 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
     private MemoryStream? _file;
     private Sink? _sink;
     private Level? _level;
+    private Variation? _variation;
 
     /// <summary>Bytes of all parts so far.</summary>
     public long Length => _finished + (_file?.Length ?? 0);
@@ -92,6 +93,7 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
             ? (int)Math.Clamp(header + (long)Math.Ceiling(part * rate - 0.01) * 2 * _channels, header, Math.Min(Engine.MostBytes, room)) : 0);
         _sink = Sink.Open(_file, request, rate);
         _level = new Level(rate, _channels);
+        _variation = new Variation(rate, _channels);
         _written = 0;
     }
 
@@ -99,6 +101,7 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
     {
         _written += samples.Length / _channels;
         _level!.Add(samples);
+        _variation!.Add(samples);
         _sink!.Write(samples);
     }
 
@@ -106,7 +109,7 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
     {
         _sink!.Finish();
         _parts.Add(new(_file!.Length == _file.Capacity ? _file.GetBuffer() : _file.ToArray(),
-            offset + TimeSpan.FromSeconds(_start / (double)rate), TimeSpan.FromSeconds(_written / (double)rate), _level!.Decibels));
+            offset + TimeSpan.FromSeconds(_start / (double)rate), TimeSpan.FromSeconds(_written / (double)rate), _level!.Decibels) { VariationDb = _variation!.Decibels });
         _start += _written;
         _finished += _file.Length;
         Dispose();

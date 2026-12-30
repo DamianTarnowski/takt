@@ -37,6 +37,67 @@ public sealed class VoiceTests
         Assert.Equal(7.5, done.Source.Duration.TotalSeconds, 0.001);
     }
 
+    /// <summary>Whisper wrote "Thank you" or "Look" for every one of 72 recordings of steady noise, at any level.</summary>
+    [Theory, InlineData(-75), InlineData(-55), InlineData(-40), InlineData(-20)]
+    public void Steady_noise_holds_no_speech(double level)
+    {
+        foreach (var seconds in (double[])[1, 3, 60])
+            foreach (var hum in (double[])[0, 0.5])
+                foreach (var output in (RecordingRequest[])[new(), new() { SampleRate = 8_000 }, new() { Output = RecordingOutput.Opus, Channels = 2 }, new() { TrimSilence = true }])
+                {
+                    var done = RecordingTests.Done(Noise(seconds, level, hum), output);
+                    Assert.InRange(done.VariationDb!.Value, 0, 2.5);
+                    Assert.False(done.MayHoldSpeech);
+                }
+        Assert.All(Assert.IsType<RecordingResult.Split>(Recording.Split(Noise(60, level, 0), TimeSpan.FromSeconds(10))).Parts, p => Assert.False(p.MayHoldSpeech));
+    }
+
+    [Theory, InlineData(10, 0.2, -20, -35), InlineData(60, 0.2, -30, -45), InlineData(2, 1, -40, -50), InlineData(600, 0.3, -20, -40)]
+    public void One_word_in_long_noise_may_be_speech(double seconds, double word, double loud, double room)
+    {
+        var done = RecordingTests.Done(Message(seconds * 0.4, word, seconds * 0.6 - word, loud, room));
+        Assert.InRange(done.VariationDb!.Value - (loud - room), 3.5, 4.5); // white noise loses 4 dB between 300 and 3400 Hz, the tone nothing
+        Assert.True(done.MayHoldSpeech);
+    }
+
+    [Fact]
+    public void A_click_is_not_a_word_and_a_short_word_is_never_taken_for_noise()
+    {
+        Assert.False(RecordingTests.Done(Message(3, 0.03, 3, -10, -50)).MayHoldSpeech);
+        var word = RecordingTests.Done(Message(0, 0.9, 0, -20, -60)); // nothing but the word, and a tone is as steady as noise
+        Assert.Null(word.VariationDb);
+        Assert.True(word.MayHoldSpeech);
+        Assert.False(RecordingTests.Done(Message(0.5, 0, 0, 0, -70)).MayHoldSpeech); // but silence is silence
+    }
+
+    [Fact]
+    public void The_rumble_of_a_room_does_not_pass_for_speech()
+    {
+        // 60 Hz that comes and goes, 20 dB louder than the hiss.
+        var file = Noise(10, -50, 0);
+        for (var i = 0; i < 10 * Rate; i++)
+        {
+            var at = file.AsSpan(44 + i * 2);
+            BinaryPrimitives.WriteInt16LittleEndian(at, (short)(BinaryPrimitives.ReadInt16LittleEndian(at) + 1500 * Math.Sin(i * 0.4 / Rate * Math.Tau) * Math.Sin(i * 60.0 / Rate * Math.Tau)));
+        }
+        var done = RecordingTests.Done(file);
+        Assert.True(done.LoudestDb > -35);
+        Assert.False(done.MayHoldSpeech, $"{done.VariationDb} dB");
+    }
+
+    /// <summary>White noise, and as much of the hum of the mains with its overtones as asked for.</summary>
+    private static byte[] Noise(double seconds, double level, double hum)
+    {
+        var file = Message(seconds, 0, 0, 0, level + 10 * Math.Log10(1 - hum));
+        for (var i = 0; hum > 0 && i < (int)(seconds * Rate); i++)
+        {
+            var at = file.AsSpan(44 + i * 2);
+            var tone = Math.Sin(i * 50.0 / Rate * Math.Tau) + Math.Sin(i * 450.0 / Rate * Math.Tau) * 0.5;
+            BinaryPrimitives.WriteInt16LittleEndian(at, (short)(BinaryPrimitives.ReadInt16LittleEndian(at) + tone * 32767 * Math.Pow(10, level / 20) * Math.Sqrt(hum * 1.6)));
+        }
+        return file;
+    }
+
     [Fact]
     public void What_remains_is_the_same_sound()
     {
