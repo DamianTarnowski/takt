@@ -122,6 +122,17 @@ Other models differ a lot in this. 91 pieces of 2 to 8 s of the same rooms, aske
 
 The JSON lost none of 60 recordings with speech and got as many words wrong as before (3.9%); one recording was blocked by the safety filter. A sentence in the instruction ("if nobody speaks, answer [no speech]") helped less: 35 instead of 69 of 91, measured with more thinking. So use a model made for transcription, and a chat model only as a spare.
 
+Plain noise is harder for it than rooms, and the wording matters. The same chat model again, one run: 46 pieces of rooms and silence, 24 of white and 24 of pink noise from −70 to −40 dB, and 40 sentences and 20 short commands in noise 30 to 8 dB below the voice.
+
+| | Rooms, silence | White noise | Pink noise | Wrong words in sentences |
+|---|---|---|---|---|
+| Only asked to transcribe | 46 of 46 | 24 of 24 | 24 of 24 | 2.7% |
+| JSON as above | 4 | 4 | 8 | 4.1% |
+| "Speech" described more strictly | 4 | 2 | 5 | 3.2% |
+| The same, and told that recordings often hold no speech | 1 | 4 | 1 | 4.2% |
+
+Every version with JSON took the one-word command "Muzyka" (music) for no speech. Whether the wrong words in sentences rose by chance we do not know: in the run before they did not.
+
 With `response_format=verbose_json` whisper.cpp says how sure it is of every word, and **that does help**. The mean over the words was below 0.45 for 109 of 120 recordings of those rooms (2 to 15 s) and for none of 202 with speech: sentences from FLEURS, pieces of 1.5 s, speech in a room as loud as itself, and short commands of a synthetic voice, the least certain of which had 0.48. One command or sentence in 28 s of room noise had at least 0.61. `no_speech_prob` is next to zero for everything. None of this is in Takt, because only the client of the service sees the answer. Two things stay open: 11 of the 120 were made up with a certainty of 0.51 to 0.86, and in long noise Whisper may write a real command twice. All of it is one model (large-v3-turbo) and one language, Polish.
 
 Two channels that move against each other, as from a microphone with crossed wires, cancel out when they are mixed to mono, in FFmpeg too. Such a recording comes out as silence. Ask for two channels to keep it.
