@@ -67,7 +67,7 @@ In the whole second recording Whisper left out one passage of 25 words, though t
 
 **Loudness does not matter to Whisper,** so Takt does not even it out. The same 60 recordings, wrong words: 6.4% as they were, 6.1% brought to one level, 7.3% made 30 dB quieter. The first two differ by 3 words of 1069.
 
-**`TrimSilence`** made these 60 recordings 9.9% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
+**`TrimSilence`** made these 60 recordings 9.8% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
 
 FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30 dB and with libopus to 80.
 
@@ -77,7 +77,7 @@ FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30
 
 **A second reader is a second opinion.** In the first version OneAudio read Ogg, MP3 and FLAC files again by itself after we had measured them. Built files showed 40 cases in which that went wrong: 1,951 bytes of Ogg were measured as 3.6 seconds and came out as 58 minutes, because the decoder filled holes with silence; an MP3 whose encoder had been killed was refused; two MP3 files put together ended after the first; one broken byte took the rest of the recording with it. Now the decoder gets exactly the packets that were measured, except for Vorbis and FLAC in Ogg, and a broken packet takes only itself. The files are in `ReaderTests.cs`.
 
-The worst one was in the edit list of MP4. Some editors only mark the middle of a recording as cut out and leave the sound in the file, and Takt gave it back. It no longer does, and when packets are missing or the time table disagrees with them, so that nobody can tell what was cut out, the file is refused.
+The worst one was in the edit list of MP4. Some editors only mark the middle of a recording as cut out and leave the sound in the file, and Takt gave it back. It no longer does, and when packets are missing or the time table disagrees with them, so that nobody can tell what was cut out, the file is refused. None of 48 files that FFmpeg cut, joined and fragmented without encoding them again was refused, and all have the length that FFmpeg gives them, to the padding of the encoder.
 
 What we know and leave as it is:
 
