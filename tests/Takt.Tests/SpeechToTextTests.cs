@@ -172,14 +172,14 @@ public sealed class SpeechToTextTests
     [Fact]
     public async Task Streaming_gives_all_the_text_before_the_part_that_failed()
     {
+        var parts = (await Client(new(), InShortParts).GetTextAsync(new MemoryStream(Say(Long)))).GetTaktReport()!.Parts;
         var listener = new Listener { Wait = (call, ct) => call == 2 ? throw new HttpRequestException("busy") : Task.Delay(50, ct) };
         var text = "";
         Assert.Equal("busy", (await Assert.ThrowsAsync<HttpRequestException>(async () =>
         {
             await foreach (var update in Client(listener, InShortParts).GetStreamingTextAsync(new MemoryStream(Say(Long)))) text += update;
         })).Message);
-        Assert.StartsWith(text, Spaced(Long));
-        Assert.InRange(text.Length, 12, 24); // two parts of about five digits
+        Assert.Equal(parts[0].Response!.Text + " " + parts[1].Response!.Text, text);
         Assert.Equal(0, listener.Now);
         Assert.InRange(listener.Calls, 3, 4); // those that were on their way when the third failed, and none after
     }
@@ -228,7 +228,85 @@ public sealed class SpeechToTextTests
     [Fact]
     public async Task Another_model_in_the_middle_leaves_the_name_of_the_model_open()
     {
-        Assert.Null((await Client(new() { Model = call => call == 1 ? "spare" : "tones" }, InShortParts).GetTextAsync(new MemoryStream(Say(Long)))).ModelId);
+        foreach (var (spare, name) in ((int, string?)[])[(1, null), (-1, "tones")])
+        {
+            var client = Client(new() { Model = call => call == spare ? "spare" : "tones" }, InShortParts);
+            Assert.Equal(name, (await client.GetTextAsync(new MemoryStream(Say(Long)))).ModelId);
+            var streamed = (await Client(new() { Model = call => call == spare ? "spare" : "tones" }, InShortParts).GetStreamingTextAsync(new MemoryStream(Say(Long))).ToListAsync()).ToSpeechToTextResponse();
+            Assert.Equal(name, streamed.ModelId);
+            Assert.Contains(streamed.GetTaktReport()!.Parts, p => p.Response!.ModelId == "tones");
+        }
+    }
+
+    [Fact]
+    public async Task Parts_that_share_one_connection_do_not_wait_for_each_other_for_ever()
+    {
+        // The second part holds the only connection until it has said everything, and the first one waits for it.
+        using var connection = new SemaphoreSlim(0, 1);
+        var client = new Scripted(Speak).AsBuilder().UseTakt(InShortParts with { MaxConcurrency = 2 }).Build();
+        var said = 0;
+        await foreach (var update in client.GetStreamingTextAsync(new MemoryStream(Say("01234567"))).WithCancellation(new CancellationTokenSource(TimeSpan.FromSeconds(30)).Token))
+            if (update.Text.Trim().Length > 0) said++;
+        Assert.Equal(1 + 40_000, said);
+
+        async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak(int call, [EnumeratorCancellation] CancellationToken ct)
+        {
+            if (call == 0) await connection.WaitAsync(ct);
+            for (var i = 0; i < (call == 0 ? 1 : 40_000); i++) yield return new("a");
+            if (call == 1) connection.Release();
+        }
+    }
+
+    [Fact]
+    public async Task A_service_that_never_stops_is_stopped()
+    {
+        var running = 0;
+        var client = new Scripted(Speak).AsBuilder().UseTakt(InShortParts).Build();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => { await foreach (var _ in client.GetStreamingTextAsync(new MemoryStream(Say("0123456789")))) { } });
+        Assert.Equal(0, running);
+
+        async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak(int call, [EnumeratorCancellation] CancellationToken ct)
+        {
+            Interlocked.Increment(ref running);
+            try { while (true) { await Task.CompletedTask; yield return new("a"); } }
+            finally { Interlocked.Decrement(ref running); }
+        }
+    }
+
+    [Theory, InlineData(true, false), InlineData(false, true), InlineData(true, true), InlineData(false, false)]
+    public async Task Half_of_the_times_is_filled_with_those_of_the_part(bool firstBegins, bool firstEnds)
+    {
+        // One part gives what the other leaves out.
+        var client = new Scripted((call, _) => Speak(call)).AsBuilder().UseTakt(InShortParts with { MaxConcurrency = 1 }).Build();
+        var whole = (await client.GetStreamingTextAsync(new MemoryStream(Say("01234567"))).ToListAsync()).ToSpeechToTextResponse();
+        var parts = whole.GetTaktReport()!.Parts;
+        Assert.Equal(2, parts.Count);
+        Assert.Equal(parts[0].Start + (firstBegins ? TimeSpan.FromSeconds(1) : TimeSpan.Zero), whole.StartTime);
+        Assert.Equal(parts[1].Start + (firstEnds ? parts[1].Duration : TimeSpan.FromSeconds(2)), whole.EndTime);
+
+        async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak(int call)
+        {
+            await Task.CompletedTask;
+            yield return new("a") { StartTime = firstBegins == (call == 0) ? TimeSpan.FromSeconds(1) : null, EndTime = firstEnds == (call == 0) ? TimeSpan.FromSeconds(2) : null };
+        }
+    }
+
+    [Fact]
+    public async Task What_comes_with_the_end_of_a_session_without_text_is_kept()
+    {
+        var client = new Scripted((_, _) => Speak()).AsBuilder().UseTakt().Build();
+        var whole = (await client.GetStreamingTextAsync(new MemoryStream(Say("12"))).ToListAsync()).ToSpeechToTextResponse();
+        Assert.Equal(("a", "small", "answer"), (whole.Text, whole.ModelId, whole.ResponseId));
+        Assert.Equal((TimeSpan.FromSeconds(0.1), TimeSpan.FromSeconds(1.7)), (whole.StartTime, whole.EndTime));
+        Assert.Equal(0.01m, whole.AdditionalProperties!["cost"]);
+
+        static async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak()
+        {
+            await Task.CompletedTask;
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionOpen, StartTime = TimeSpan.FromSeconds(0.1) };
+            yield return new("a");
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, EndTime = TimeSpan.FromSeconds(1.7), ModelId = "small", ResponseId = "answer", AdditionalProperties = new() { ["cost"] = 0.01m } };
+        }
     }
 
     [Fact]
@@ -259,6 +337,20 @@ public sealed class SpeechToTextTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Client(new(), new() { MaxConcurrency = 0 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Client(new(), new() { LongestPart = TimeSpan.FromSeconds(1) }));
         Assert.Throws<ArgumentNullException>(() => Client(new(), new() { Limits = null! }));
+    }
+
+    /// <summary>Says what the test wants, without listening.</summary>
+    private sealed class Scripted(Func<int, CancellationToken, IAsyncEnumerable<SpeechToTextResponseUpdate>> speak) : ISpeechToTextClient
+    {
+        private int _calls;
+
+        public IAsyncEnumerable<SpeechToTextResponseUpdate> GetStreamingTextAsync(Stream audio, SpeechToTextOptions? options = null, CancellationToken ct = default) => speak(Interlocked.Increment(ref _calls) - 1, ct);
+
+        public Task<SpeechToTextResponse> GetTextAsync(Stream audio, SpeechToTextOptions? options = null, CancellationToken ct = default) => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose() { }
     }
 
     /// <summary>Hears tones and writes them down as digits. Takes only what Whisper takes: 16 kHz mono WAV.</summary>
@@ -300,10 +392,10 @@ public sealed class SpeechToTextTests
         {
             yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionOpen };
             var (call, digits) = await ListenAsync(audio, options, ct);
-            if (Words is not null) yield return new(Words(call)) { Kind = SpeechToTextResponseUpdateKind.TextUpdated };
+            if (Words is not null) yield return new(Words(call)) { Kind = SpeechToTextResponseUpdateKind.TextUpdated, ModelId = Model(call) };
             else
                 foreach (var (digit, from, to) in digits)
-                    yield return new((from == digits[0].From ? "" : " ") + digit) { Kind = SpeechToTextResponseUpdateKind.TextUpdating, StartTime = GivesTimes ? from : null, EndTime = GivesTimes ? to : null };
+                    yield return new((from == digits[0].From ? "" : " ") + digit) { Kind = SpeechToTextResponseUpdateKind.TextUpdating, ModelId = Model(call), StartTime = GivesTimes ? from : null, EndTime = GivesTimes ? to : null };
             // As the client of OpenAI does it: the usage comes with the end of the session and without times.
             yield return new([new UsageContent(new() { InputTokenCount = 1 })]) { Kind = SpeechToTextResponseUpdateKind.SessionClose, ResponseId = "answer " + call, AdditionalProperties = Says?.Invoke(call) };
         }

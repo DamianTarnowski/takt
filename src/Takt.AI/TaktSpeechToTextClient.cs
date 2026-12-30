@@ -15,7 +15,7 @@ namespace Takt.AI;
 /// </remarks>
 public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
 {
-    private const int MostWaiting = 10_000; // updates of one part, which are words; more only wait until the earlier parts are read
+    private const int MostUpdates = 100_000; // for one part; an hour of speech has some ten thousand words
 
     private readonly TaktOptions _options;
 
@@ -60,8 +60,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         }
         if (work.ToSend.Count > 0 && work.Parts[work.ToSend[0]].Response is { } first)
         {
-            // Another model can answer for another part when the first is busy.
-            if (work.ToSend.All(at => work.Parts[at].Response!.ModelId == first.ModelId)) whole.ModelId = first.ModelId;
+            whole.ModelId = work.Model;
             // The rest belongs to one answer. The price of one of ten parts would pass for the price of the whole.
             if (work.ToSend.Count == 1) (whole.ResponseId, whole.RawRepresentation, whole.AdditionalProperties) = (first.ResponseId, first.RawRepresentation, first.AdditionalProperties?.Clone());
         }
@@ -72,7 +71,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
     /// <summary>
     /// Sends the recording and returns the text in order as it comes, so that the beginning of a long recording is there before its end is
     /// done. When a part fails, all the text before it has already been returned. When the service gives no times, those of the part come
-    /// after its text. The last update has no text, only the <see cref="TaktReport"/>.
+    /// after its text. The last update has no text, only the <see cref="TaktReport"/> and the name of the model, when it was the same for all.
     /// </summary>
     /// <exception cref="RecordingRejectedException">The recording breaks the limits or cannot be read. Nothing was sent.</exception>
     public override async IAsyncEnumerable<SpeechToTextResponseUpdate> GetStreamingTextAsync(
@@ -87,17 +86,20 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
             for (var next = 0; next < work.ToSend.Count || ahead.Count > 0;)
             {
                 // Once a part has failed, there is no use in paying for those behind it.
-                while (next < work.ToSend.Count && ahead.Count < _options.MaxConcurrency && !ahead.Any(a => a.Listening is { IsCompleted: true, Result: false }))
+                while (next < work.ToSend.Count && ahead.Count < _options.MaxConcurrency)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var channel = Channel.CreateBounded<SpeechToTextResponseUpdate>(new BoundedChannelOptions(MostWaiting) { SingleReader = true, SingleWriter = true });
-                    ahead.Enqueue((work.ToSend[next], channel.Reader, ListenAsync(work.Take(work.ToSend[next]), work.OptionsForOne(), channel.Writer, stop.Token)));
+                    var asked = work.OptionsForOne();
+                    if (ahead.Any(a => a.Listening is { IsCompleted: true, Result: false })) break;
+                    // The later parts never wait for the first one to be read: they may hold the connection that it needs.
+                    var channel = Channel.CreateUnbounded<SpeechToTextResponseUpdate>(new() { SingleReader = true, SingleWriter = true });
+                    ahead.Enqueue((work.ToSend[next], channel.Reader, ListenAsync(work.Take(work.ToSend[next]), asked, channel.Writer, stop.Token)));
                     next++;
                 }
                 var (at, updates, _) = ahead.Peek();
                 var part = work.Parts[at];
                 List<SpeechToTextResponseUpdate> said = [];
-                bool words = false, timed = false;
+                bool words = false, begun = false, ended = false;
                 seam.NextPart();
                 await foreach (var update in updates.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -105,7 +107,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                     said.Add(update);
                     // The sessions with the service begin and end with every part, ours only once. What they carry, such as the usage, stays.
                     var session = update.Kind == SpeechToTextResponseUpdateKind.SessionOpen || update.Kind == SpeechToTextResponseUpdateKind.SessionClose;
-                    if (session && update.Contents.Count == 0) continue;
+                    if (session && update is { Contents.Count: 0, StartTime: null, EndTime: null, ModelId: null, ResponseId: null, AdditionalProperties: null, RawRepresentation: null }) continue;
                     List<AIContent> contents = [];
                     foreach (var content in update.Contents)
                     {
@@ -113,24 +115,27 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                         contents.Add(content);
                     }
                     words |= update.Text.Length > 0;
-                    timed |= update.StartTime is not null || update.EndTime is not null;
+                    begun |= update.StartTime is not null;
+                    ended |= update.EndTime is not null;
                     yield return new()
                     {
                         Kind = session ? SpeechToTextResponseUpdateKind.TextUpdated : update.Kind,
                         Contents = contents,
                         StartTime = update.StartTime is { } from ? Place(part, from) : null,
                         EndTime = update.EndTime is { } to ? Place(part, to) : null,
-                        ModelId = update.ModelId,
+                        // Whoever joins the updates takes the last name for the model of the whole.
+                        ModelId = work.ToSend.Count == 1 ? update.ModelId : null,
                         ResponseId = work.ToSend.Count == 1 ? update.ResponseId : null,
                         RawRepresentation = update.RawRepresentation,
                         AdditionalProperties = work.ToSend.Count == 1 ? update.AdditionalProperties : null,
                     };
                 }
-                if (words && !timed) yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = part.Start, EndTime = part.Start + part.Duration };
+                if (words && !(begun && ended))
+                    yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = begun ? null : part.Start, EndTime = ended ? null : part.Start + part.Duration };
                 work.Parts[at] = part with { Response = said.ToSpeechToTextResponse() };
                 ahead.Dequeue();
             }
-            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, AdditionalProperties = new() { [TaktExtensions.Key] = work.Report() } };
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, ModelId = work.Model, AdditionalProperties = new() { [TaktExtensions.Key] = work.Report() } };
         }
         finally
         {
@@ -145,11 +150,16 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
     private async Task<bool> ListenAsync(MemoryStream sound, SpeechToTextOptions? options, ChannelWriter<SpeechToTextResponseUpdate> updates, CancellationToken ct)
     {
         Exception? failure = null;
+        var count = 0;
         try
         {
             using (sound)
                 await foreach (var update in InnerClient.GetStreamingTextAsync(sound, options, ct).ConfigureAwait(false))
-                    await updates.WriteAsync(update, ct).ConfigureAwait(false);
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (++count > MostUpdates) throw new InvalidOperationException($"The service sent more than {MostUpdates} updates for one part of the recording.");
+                    updates.TryWrite(update);
+                }
         }
         catch (Exception e)
         {
@@ -203,6 +213,9 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         public TaktPart[] Parts { get; }
 
         public List<int> ToSend { get; }
+
+        /// <summary>Null when another model answered for another part, which happens when the first is busy.</summary>
+        public string? Model => ToSend.Select(at => Parts[at].Response?.ModelId).Distinct().Take(2).ToArray() is [var one] ? one : null;
 
         /// <summary>A client may change what it gets, and several work at the same time.</summary>
         public SpeechToTextOptions? OptionsForOne() => _options?.Clone();

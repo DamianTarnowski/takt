@@ -229,31 +229,33 @@ internal sealed class Level(int rate, int channels)
 /// </summary>
 internal sealed class Variation(int rate, int channels)
 {
-    private readonly int _step = rate / 100;
-    private readonly Filter _low = new(rate, 300, high: true), _high = new(rate, Math.Min(3400, rate * 0.45), high: false);
-    private readonly float[] _steps = new float[10]; // hundredths of a second
+    private readonly int _step = (rate + 99) / 100;
+    private readonly (Filter Low, Filter High)[] _filters = [.. Enumerable.Range(0, channels).Select(_ => (new Filter(rate, 300, high: true), new Filter(rate, Math.Min(3400, rate * 0.45), high: false)))];
+    private readonly float[] _last = new float[10]; // the last ten steps, which are hundredths of a second
     private readonly List<float> _tenths = [];
     private double _sum;
     private float _loudest;
-    private int _count, _filled;
+    private int _count, _steps;
 
     public void Add(ReadOnlySpan<float> samples)
     {
+        Span<float> sorted = stackalloc float[10];
         for (var i = 0; i < samples.Length; i += channels)
         {
-            var sound = 0f;
-            for (var c = 0; c < channels; c++) sound += samples[i + c];
-            var heard = _high.Next(_low.Next(sound / channels));
-            _sum += heard * heard;
+            // Every channel by itself: two that move against each other would add up to silence.
+            for (var c = 0; c < channels; c++)
+            {
+                var heard = _filters[c].High.Next(_filters[c].Low.Next(float.IsFinite(samples[i + c]) ? samples[i + c] : 0));
+                _sum += heard * heard;
+            }
             if (++_count < _step) continue;
-            _steps[_filled++] = (float)(_sum / _step);
+            _last[_steps++ % _last.Length] = (float)(_sum / (_step * channels));
             (_sum, _count) = (0, 0);
-            if (_filled < _steps.Length) continue;
-            _filled = 0;
-            _tenths.Add(_steps.Average());
-            // The fifth loudest of the ten steps: a word lasts longer than a click, which is in four of them at most.
-            Array.Sort(_steps);
-            _loudest = Math.Max(_loudest, _steps[^5]);
+            // The fifth loudest of the last ten steps, wherever a word begins: it lasts longer than a click, which is in four of them at most.
+            _last.CopyTo(sorted);
+            sorted.Sort();
+            _loudest = Math.Max(_loudest, sorted[^5]);
+            if (_steps % _last.Length == 0) _tenths.Add(_last.Average());
         }
     }
 

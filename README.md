@@ -11,7 +11,7 @@ else if (result is RecordingResult.Rejected no) log.LogWarning("{Reason}: {Messa
 
 - **Knows how long a file plays before decoding it.** The length is counted from the packets, not taken from the header, which browsers leave empty. A 5 MB file with ten hours of silence is refused in 6 ms.
 - **A bad file is a result, not an exception.** Half a voice message is kept and marked with `Complete = false`, or refused if you prefer.
-- **Knows when nobody speaks.** Whisper made up words for every one of 72 recordings of steady noise we gave it ("Thank you.", "Look."). `MayHoldSpeech` is false for silence and for noise that never changes, such as a fan, and was never false for 338 recordings of real speech. It cannot tell speech from the small sounds of a room where people move about.
+- **Knows when nobody speaks.** Whisper made up words for every one of 72 recordings of steady noise we gave it ("Thank you.", "Look."). `MayHoldSpeech` is false for silence and for noise that never changes, such as a fan, and was never false for 338 recordings of real speech. It cannot tell speech from the small sounds of a room where people move about; there [look at how sure Whisper is of its words](https://github.com/DamianTarnowski/takt/blob/main/docs/roadmap.md#when-nobody-speaks).
 - **No process to start, nothing to install.** Plain C#, no `unsafe`, works with NativeAOT. Takt and the decoders together take 1 MB.
 
 ## What it reads

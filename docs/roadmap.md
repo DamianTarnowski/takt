@@ -83,23 +83,27 @@ People press the button and say nothing, and a speech model answers anyway. We s
 | Whisper (whisper.cpp) | 72 of 72: "Dziękuję." (thank you), "Zobaczcie." (look), "..." |
 | `gpt-transcribe` | 0 of 72 |
 
-So a limit of loudness does not help: the noise of an ordinary room is louder than quiet speech. What differs is how much the loudness changes. `VariationDb` compares the loudest tenth of a second with the quiet ones between 300 and 3400 Hz, because below that every room rumbles up and down.
+So a limit of loudness does not help: the noise of an ordinary room is louder than quiet speech. What differs is how much the loudness changes. `VariationDb` compares the loudest moment with the quiet tenths of a second between 300 and 3400 Hz, because below that every room rumbles up and down. The loudest moment is the fifth loudest of ten neighbouring hundredths of a second, so that a click does not count.
 
 | | Smallest | Half of them | Largest |
 |---|---|---|---|
-| Pink noise, 2 to 30 s | 0.5 | 1.1 | 1.8 |
-| Speech, 338 whole recordings of FLEURS | 28.7 | | |
-| The same without silence at the ends | 16.6 | | |
-| Pieces of 2 s in which somebody speaks, 606 | 8.3 | 21 | |
-| Pieces of 1 s, 1,166 | 3.2 | 15.5 | |
+| Pink noise, 1 s to 2 min, 872 | 0.6 | 1.1 | 1.9 |
+| Speech, 338 whole recordings of FLEURS | 28.7 | 50.8 | |
+| The same without silence at the ends | 17.6 | 45 | |
+| Pieces of 2 s in which somebody speaks, 695 | 8.6 | 22 | |
+| Pieces of 1 s, 1,334 | 4.5 | 16 | |
 | Speech in pink noise as loud as itself, 150 | 10.5 | 15.3 | |
 | Imitated whisper, 40 | 25.7 | 38.1 | |
 | Echo of 2 s and noise as loud as speech, 40 | 6.5 | 8.6 | |
 | Compressed 10:1, 40 | 7.3 | 9.8 | |
 
-`MayHoldSpeech` says no below 3 dB, and never for a recording under a second. It lost none of the 338 recordings, at 16 and 8 kHz and as Opus. It would lose speech 10 dB quieter than the noise around it, and one word of a quarter of a second in half a minute of noise as loud as the word (some of 40). The hard cases were made from FLEURS by calculation, not recorded.
+`MayHoldSpeech` says no below 3 dB of variation, which nobody can measure in less than a second, and for silence below −60 dB of any length. It lost none of the 338 recordings, at 16 and 8 kHz and as Opus. It would lose speech 10 dB quieter than the noise around it, and now and then one word of a quarter of a second in half a minute of noise as loud as the word (1 of 60). The hard cases were made from FLEURS by calculation, not recorded.
 
-**It does not help in most real rooms.** Of six rooms recorded for DEMAND (living room, laundry, corridor, office, cafeteria, car; 12 pieces of 5 s each) Whisper made up words for all 72, and `MayHoldSpeech` stopped only 4: three from the laundry and one from the car. Steps, cups and voices behind a wall change as much as speech does (1.6 to 26 dB), so no limit on this number can tell them apart without losing speech in noise. What is left is the certainty that the speech model reports itself.
+**It does not help in most real rooms.** Of six rooms recorded for DEMAND (living room, laundry, corridor, office, cafeteria, car; 12 pieces of 5 s each) Whisper made up words for all 72. Cut whole into 444 such pieces, `MayHoldSpeech` stops 27: from the laundry, the corridor, the car and the office, and none from the living room and the cafeteria. Steps, cups and voices behind a wall change as much as speech does (1.7 to 26 dB), so no limit on this number can tell them apart without losing speech in noise. What is left is the certainty that the speech model reports itself.
+
+With `response_format=verbose_json` whisper.cpp says how sure it is of every word, and **that does help**. The mean over the words was below 0.45 for 109 of 120 recordings of those rooms (2 to 15 s) and for none of 202 with speech: sentences from FLEURS, pieces of 1.5 s, speech in a room as loud as itself, and short commands of a synthetic voice, the least certain of which had 0.48. One command or sentence in 28 s of room noise had at least 0.61. `no_speech_prob` is next to zero for everything. None of this is in Takt, because only the client of the service sees the answer. Two things stay open: 11 of the 120 were made up with a certainty of 0.51 to 0.86, and in long noise Whisper may write a real command twice. All of it is one model (large-v3-turbo) and one language, Polish.
+
+Two channels that move against each other, as from a microphone with crossed wires, cancel out when they are mixed to mono, in FFmpeg too. Such a recording comes out as silence. Ask for two channels to keep it.
 
 ## Broken and hostile files
 

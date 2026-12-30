@@ -172,12 +172,39 @@ public sealed class VoiceTests
     }
 
     [Fact]
+    public void Channels_that_move_against_each_other_are_not_silence()
+    {
+        // A microphone with crossed wires. Mixed to mono the two cancel out, as they do in FFmpeg; in stereo everything is there.
+        var file = Message(1, 0.5, 1, -15, -200, channels: 2);
+        for (var i = 46; i < file.Length; i += 4) BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(i), (short)-BinaryPrimitives.ReadInt16LittleEndian(file.AsSpan(i)));
+        foreach (var rate in (int?[])[null, 8_000, 48_000])
+            Assert.True(RecordingTests.Done(file, new() { Channels = 2, SampleRate = rate }).MayHoldSpeech);
+        Assert.Equal(-120, RecordingTests.Done(file).LoudestDb);
+    }
+
+    [Fact]
+    public void Variation_needs_a_whole_second_at_any_rate()
+    {
+        foreach (var rate in (int[])[8_000, 11_025, 16_000, 22_050, 44_100, 48_000])
+            foreach (var (frames, known) in ((int, bool)[])[(rate - 1, false), (rate + rate / 100, true)])
+            {
+                var file = new byte[44 + frames * 2];
+                Samples.WavHeader(file, rate);
+                Assert.Equal(known, RecordingTests.Done(file, new() { SampleRate = null }).VariationDb is not null);
+            }
+    }
+
+    [Fact]
     public void A_word_at_the_very_end_is_heard()
     {
         // 80 ms of sound, less than the tenth of a second in which the level is measured.
-        Assert.InRange(RecordingTests.Done(Message(8.295, 0.08, 0, -12, -200)).LoudestDb, -14, -12);
+        var whole = RecordingTests.Done(Message(8.295, 0.08, 0, -12, -200));
+        Assert.InRange(whole.LoudestDb, -14, -12);
+        Assert.True(whole.MayHoldSpeech);
         var split = Assert.IsType<RecordingResult.Split>(Recording.Split(Message(8.295, 0.08, 0, -12, -200), TimeSpan.FromSeconds(6)));
         Assert.InRange(split.Parts[^1].LoudestDb, -14, -12);
+        Assert.True(split.Parts[^1].MayHoldSpeech);
+        Assert.True(RecordingTests.Done(Message(2, 0.08, 0, -12, -40), new() { TrimSilence = true }).MayHoldSpeech);
         Assert.Equal(-120, split.Parts[0].LoudestDb);
         // At this rate a hundredth of a second is no whole number of samples, and the last hundred would fall off the end.
         var file = new byte[44 + 44_100 * 2];
