@@ -112,6 +112,16 @@ So a limit of loudness does not help: the noise of an ordinary room is louder th
 
 **It does not help in most real rooms.** Of six rooms recorded for DEMAND (living room, laundry, corridor, office, cafeteria, car; 12 pieces of 5 s each) Whisper made up words for all 72. Cut whole into 444 such pieces, `MayHoldSpeech` stops 27: from the laundry, the corridor, the car and the office, and none from the living room and the cafeteria. Steps, cups and voices behind a wall change as much as speech does (1.7 to 26 dB), so no limit on this number can tell them apart without losing speech in noise. What is left is the certainty that the speech model reports itself.
 
+Other models differ a lot in this. 91 pieces of 2 to 8 s of the same rooms, asked in Polish with a list of words the application expects, one run each:
+
+| | Words made up |
+|---|---|
+| `gemini-3.5-transcribe` | 0 of 91 |
+| `gemini-3.8-flash`, a chat model asked to transcribe | 89 of 91, often whole sentences built from the list of words |
+| the same, answering in JSON what it hears, whether anybody speaks, and only then the text | 10 of 91 |
+
+The JSON lost none of 60 recordings with speech and got as many words wrong as before (3.9%); one recording was blocked by the safety filter. A sentence in the instruction ("if nobody speaks, answer [no speech]") helped less: 35 instead of 69 of 91, measured with more thinking. So use a model made for transcription, and a chat model only as a spare.
+
 With `response_format=verbose_json` whisper.cpp says how sure it is of every word, and **that does help**. The mean over the words was below 0.45 for 109 of 120 recordings of those rooms (2 to 15 s) and for none of 202 with speech: sentences from FLEURS, pieces of 1.5 s, speech in a room as loud as itself, and short commands of a synthetic voice, the least certain of which had 0.48. One command or sentence in 28 s of room noise had at least 0.61. `no_speech_prob` is next to zero for everything. None of this is in Takt, because only the client of the service sees the answer. Two things stay open: 11 of the 120 were made up with a certainty of 0.51 to 0.86, and in long noise Whisper may write a real command twice. All of it is one model (large-v3-turbo) and one language, Polish.
 
 Two channels that move against each other, as from a microphone with crossed wires, cancel out when they are mixed to mono, in FFmpeg too. Such a recording comes out as silence. Ask for two channels to keep it.
