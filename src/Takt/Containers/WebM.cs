@@ -22,12 +22,17 @@ internal static class WebM
     public static void Read(ReadOnlySpan<byte> data, Track track)
     {
         Entry? chosen = null;
-        string? other = null;
         var preSkip = 0;
         // Every turn moves forward by the two bytes or more that an element header takes.
         for (var at = 0; at < data.Length;)
         {
-            if (!ReadElement(data[at..], out var id, out var header, out var size)) { track.Complete = false; break; }
+            if (!ReadElement(data[at..], out var id, out var header, out var size))
+            {
+                track.Complete = false;
+                at++; // what is broken may be a cluster itself
+                if (!FindCluster(data, ref at)) break;
+                continue;
+            }
             at += header;
             var left = data.Length - at;
             if (id is Segment or Tracks or Cluster)
@@ -38,7 +43,8 @@ internal static class WebM
             if (size < 0 || size > left)
             {
                 track.Complete = false;
-                if (id != BlockGroup) break; // of unknown size may be only what was entered above
+                if (FindCluster(data, ref at)) continue; // of unknown size may be only what was entered above, so this is damage
+                if (id != BlockGroup) break;
                 size = left;
             }
             var body = data.Slice(at, (int)size);
@@ -50,7 +56,12 @@ internal static class WebM
                     if (!OpusPacket.ReadHead(entry.Setup, out var channels, out preSkip)) { track.Damaged("the Opus header makes no sense"); return; }
                     (chosen, track.Codec, track.SampleRate, track.Channels, track.Setup) = (entry, RecordingCodec.Opus, OpusPacket.Rate, channels, entry.Setup);
                 }
-                else if (entry.Kind == 2) other ??= entry.Encoded ? "encrypted or packed sound" : $"the codec {entry.Codec}";
+                else if (entry.Kind == 2)
+                {
+                    // The first sound in the file is what players play. Another one behind it can be a comment or another language.
+                    track.Unsupported(entry.Encoded ? "encrypted or packed sound" : $"the codec {entry.Codec}");
+                    return;
+                }
             }
             else if (id == SimpleBlock && chosen is not null)
             {
@@ -62,8 +73,17 @@ internal static class WebM
             }
             at += (int)size;
         }
-        if (chosen is null) track.Unsupported(other ?? "no sound in it");
+        if (chosen is null) track.Unsupported("no sound in it");
         else track.Trim(preSkip / (double)OpusPacket.Rate);
+    }
+
+    /// <summary>After damage the next cluster is the first place where we know again what we read.</summary>
+    private static bool FindCluster(ReadOnlySpan<byte> data, ref int at)
+    {
+        var next = data[at..].IndexOf((ReadOnlySpan<byte>)[0x1F, 0x43, 0xB6, 0x75]);
+        if (next < 0) return false;
+        at += next;
+        return true;
     }
 
     private static bool ReadElement(ReadOnlySpan<byte> data, out uint id, out int header, out long size)
@@ -178,7 +198,7 @@ internal static class WebM
     private static bool AddPacket(ReadOnlySpan<byte> packet, int offset, Track track)
     {
         var frames = OpusPacket.Frames(packet);
-        if (frames > 0) return track.Add(frames / (double)OpusPacket.Rate, new(offset, packet.Length));
+        if (frames > 0) return track.Add(frames / (double)OpusPacket.Rate, new(offset, packet.Length, frames));
         track.Complete = false;
         return true;
     }

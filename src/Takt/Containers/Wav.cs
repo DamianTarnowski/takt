@@ -33,15 +33,16 @@ internal static class Wav
                     track.Damaged("the format block makes no sense");
                     return;
                 }
+                if (bits % 8 != 0) { track.Unsupported($"WAV with {bits} bits"); return; }
                 track.SampleRate = (int)rate;
             }
             else if (name.SequenceEqual("data"u8))
             {
                 if (frame == 0) { track.Damaged("sound comes before its format"); return; }
-                // A program that writes to a pipe cannot know the size and leaves the highest value, and one that was killed leaves zero; the
-                // sound then goes on to the end. When the size of the whole file is right, a zero means that there is no sound.
+                // A program that writes to a pipe cannot know the size and leaves the highest value of 32 or 31 bits, sometimes rounded down,
+                // and one that was killed leaves zero; the sound then goes on to the end. When the size of the whole file is right, a zero means that there is no sound.
                 var whole = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]) == data.Length - 8;
-                var wanted = size == uint.MaxValue ? bigSize > 0 ? bigSize : body.Length : size == 0 && !whole ? body.Length : size;
+                var wanted = size == uint.MaxValue ? bigSize > 0 ? bigSize : body.Length : (size == 0 && !whole) || size is >= 0x7FFF_F000 and <= int.MaxValue ? Math.Min(body.Length, (long)int.MaxValue) : size;
                 if (wanted > body.Length) track.Complete = false;
                 track.Add(Math.Min(wanted, body.Length) / frame / (double)track.SampleRate);
                 return;

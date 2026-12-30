@@ -2,7 +2,10 @@ using System.Buffers.Binary;
 
 namespace Takt.Containers;
 
-/// <summary>Ogg pages (RFC 3533) with Opus, Vorbis or FLAC. Opus is measured packet by packet, the other two by the positions the pages carry.</summary>
+/// <summary>
+/// Ogg pages (RFC 3533) with Opus, Vorbis or FLAC. Opus is measured packet by packet, the other two by the positions the pages carry,
+/// and those two the decoder reads by itself.
+/// </summary>
 internal static class Ogg
 {
     private static readonly uint[] Checksums = MakeChecksums();
@@ -10,7 +13,7 @@ internal static class Ogg
     public static void Read(ReadOnlySpan<byte> data, Track track)
     {
         Link? link = null;
-        var known = false;   // the first audio stream decides about codec, rate and channels
+        var known = false;   // the first stream with sound in it decides about codec, rate and channels
         var ended = false;
         var broken = 0;
         // Every turn moves forward by at least one byte.
@@ -30,39 +33,51 @@ internal static class Ogg
             var body = 0;
             foreach (var lace in laces) body += lace;
             var size = 27 + laces.Length + body;
-            if (size > rest.Length) { track.Complete = false; break; }
-            var page = rest[..size];
-            if (Checksum(page) != BinaryPrimitives.ReadUInt32LittleEndian(page[22..]))
+            var page = rest[..Math.Min(size, rest.Length)];
+            if (size > rest.Length || Checksum(page) != BinaryPrimitives.ReadUInt32LittleEndian(page[22..]))
             {
                 // The size may be what is wrong, so the next page can lie inside this one. Looked for only a few times: pages that overlap
                 // on purpose would make us sum the same bytes over and over.
                 track.Complete = false;
                 var inside = ++broken < 100 ? page[4..].IndexOf("OggS"u8) : -1;
+                if (inside < 0 && size > rest.Length) break;
                 at += inside < 0 ? size : 4 + inside;
                 continue;
             }
+            var place = at;
             at += size;
 
             var (first, last) = ((page[5] & 2) != 0, (page[5] & 4) != 0);
             var serial = BinaryPrimitives.ReadUInt32LittleEndian(page[14..]);
             if (first)
             {
-                if (link is { Audio: false }) continue; // another stream beside the one we follow, for example video
-                var start = Start(page[(27 + laces.Length)..], serial, track, known);
+                if (link is { Audio: false, NextPage: 1 }) continue; // another stream beside the one we follow, for example video
+                var head = page[(27 + laces.Length)..];
+                var start = Start(head, serial, out var channels);
                 if (start is null) continue;
-                if (link is not null && !Finish(link, track, ended)) return;
-                (link, known, ended) = (start, true, false);
+                if (link is not null) Finish(link, track, ended);
+                known |= link is { Audio: true };
+                (link, ended) = (start, false);
+                if (!known)
+                {
+                    (track.Codec, track.SampleRate, track.Channels) = (link.Codec, link.Rate, channels);
+                    if (link.Codec == RecordingCodec.Opus) track.Setup = head.ToArray();
+                }
+                else if (link.Codec != track.Codec || (link.Codec == RecordingCodec.Opus && !GoOn(head.ToArray(), track)))
+                {
+                    (link, track.Complete) = (null, false); // sound of another kind, which does not fit in one recording
+                }
                 continue;
             }
             if (link is null || link.Serial != serial) continue;
             var number = BinaryPrimitives.ReadUInt32LittleEndian(page[18..]);
-            if (number != link.NextPage) track.Complete = false;
+            if (number != link.NextPage) (track.Complete, link.Open) = (false, 0);
             link.NextPage = number + 1;
-            if (!Count(page, laces, link, track)) return;
+            if (!Count(page, place, laces, link, track)) return;
             ended |= last;
         }
         if (link is not null) Finish(link, track, ended);
-        else if (track.Verdict == Verdict.Fine) track.Unsupported("no Opus, Vorbis or FLAC stream");
+        else if (!known) track.Unsupported("no Opus, Vorbis or FLAC stream");
     }
 
     /// <summary>One logical stream. Files put together from several recordings have several, one after another.</summary>
@@ -76,15 +91,16 @@ internal static class Ogg
         public uint NextPage { get; set; } = 1;
         public bool Audio { get; set; }
         public int Open { get; set; }                  // frames of a packet that goes on in the next page
+        public MemoryStream Begun { get; } = new();    // and its bytes so far
         public long Counted { get; set; }
+        public int LastPage { get; set; }              // frames that end in the last page
         public long Begin { get; set; } = -1;          // position before the first packet; a file cut out of a stream does not start at zero
         public long End { get; set; } = -1;
     }
 
-    private static Link? Start(ReadOnlySpan<byte> packet, uint serial, Track track, bool known)
+    private static Link? Start(ReadOnlySpan<byte> packet, uint serial, out int channels)
     {
         Link link;
-        int channels;
         if (OpusPacket.ReadHead(packet, out channels, out var preSkip)) link = new(serial, RecordingCodec.Opus, OpusPacket.Rate, preSkip, headers: 1);
         else if (packet.Length >= 30 && packet.StartsWith("\u0001vorbis"u8))
         {
@@ -97,12 +113,24 @@ internal static class Ogg
             link = new(serial, RecordingCodec.Flac, info.Rate, 0, BinaryPrimitives.ReadUInt16BigEndian(packet[7..]));
         }
         else return null;
-        if (link.Rate < Wav.LowestRate || channels == 0) return null;
-        if (!known) (track.Codec, track.SampleRate, track.Channels) = (link.Codec, link.Rate, channels);
-        return link;
+        return link.Rate < Wav.LowestRate || channels == 0 ? null : link;
     }
 
-    private static bool Count(ReadOnlySpan<byte> page, ReadOnlySpan<byte> laces, Link link, Track track)
+    /// <summary>
+    /// Another Opus stream after the first. Any decoder takes mono and stereo packets alike, so the number of channels of the first stream
+    /// is kept. With more channels than two it has to be the same.
+    /// </summary>
+    private static bool GoOn(byte[] head, Track track)
+    {
+        if ((head[18] | track.Setup[18]) == 0) head[9] = track.Setup[9];
+        if (head[9] != track.Setup[9]) return false;
+        if (!track.KeepsPackets) return true;
+        track.Packets.Add(track.Join(head, 0, header: true));
+        track.Packets.Add(track.Join(Codecs.NoTags, 0, header: true));
+        return true;
+    }
+
+    private static bool Count(ReadOnlySpan<byte> page, int place, ReadOnlySpan<byte> laces, Link link, Track track)
     {
         var position = BinaryPrimitives.ReadInt64LittleEndian(page[6..]);
         var at = 27 + laces.Length;
@@ -117,23 +145,41 @@ internal static class Ogg
             else
             {
                 packets++;
-                if (link.Codec == RecordingCodec.Opus) frames += going ? link.Open : OpusPacket.Frames(page[start..at]);
+                if (link.Codec == RecordingCodec.Opus)
+                {
+                    var length = going ? link.Open : OpusPacket.Frames(page[start..at]);
+                    var packet = new Packet(place + start, at - start, length);
+                    if (length == 0) track.Complete = false;
+                    else if (going && track.KeepsPackets)
+                    {
+                        link.Begun.Write(page[start..at]);
+                        packet = track.Join(link.Begun.GetBuffer().AsSpan(0, (int)link.Begun.Length), length);
+                    }
+                    if (length > 0 && !track.Add(length / (double)OpusPacket.Rate, packet)) return false;
+                    frames += length;
+                }
             }
             (going, start, link.Open) = (false, at, 0);
         }
-        if (start < at && !going && link.Headers == 0) link.Open = OpusPacket.Frames(page[start..at]);
+        if (start < at && link.Headers == 0 && link.Codec == RecordingCodec.Opus)
+        {
+            if (!going) (link.Open, link.Begun.Position) = (OpusPacket.Frames(page[start..at]), 0);
+            if (!going) link.Begun.SetLength(0);
+            if (link.Open > 0 && track.KeepsPackets) link.Begun.Write(page[start..at]);
+        }
         if (packets == 0) return true;
         link.Audio = true;
         if (position < 0) track.Complete = false; // a page where a packet ends must say where it is
         if (link.Codec == RecordingCodec.Opus)
         {
             link.Counted += frames;
+            link.LastPage = frames;
             if (position >= 0)
             {
                 if (link.Begin < 0) link.Begin = Math.Max(0, position - link.Counted);
                 link.End = Math.Max(link.End, position);
             }
-            return track.Add(frames / (double)OpusPacket.Rate);
+            return true;
         }
         if (position < 0) return true;
         // For Vorbis and FLAC the position is the only cheap measure. The decoder keeps count of what really comes out. A first page that
@@ -145,15 +191,15 @@ internal static class Ogg
         return track.Add(more / (double)link.Rate);
     }
 
-    private static bool Finish(Link link, Track track, bool ended)
+    private static void Finish(Link link, Track track, bool ended)
     {
         if (!ended) track.Complete = false;
-        if (link.Codec == RecordingCodec.Opus && link.Audio)
-        {
-            var padding = ended && link.End >= 0 ? Math.Max(0, link.Counted - (link.End - link.Begin)) : 0;
-            track.Trim(Math.Min(link.Counted, link.PreSkip + padding) / (double)OpusPacket.Rate);
-        }
-        return track.Verdict == Verdict.Fine;
+        if (link.Codec != RecordingCodec.Opus || !link.Audio) return;
+        // The last position can cut off a part of the last page (RFC 7845, section 4.4). One that would cut more is wrong.
+        var padding = ended && link.End >= 0 ? Math.Max(0, link.Counted - (link.End - link.Begin)) : 0;
+        if (padding > link.LastPage) padding = 0;
+        track.CutEnd(padding);
+        track.Trim(Math.Min(link.Counted, link.PreSkip + padding) / (double)OpusPacket.Rate);
     }
 
     public static uint Checksum(ReadOnlySpan<byte> page)

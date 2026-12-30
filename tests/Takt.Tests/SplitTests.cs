@@ -42,7 +42,7 @@ public sealed class SplitTests
         var end = TimeSpan.Zero;
         foreach (var part in split.Parts)
         {
-            Assert.Equal(end.TotalSeconds, part.Start.TotalSeconds, 0.0001);
+            Assert.Equal(end.TotalSeconds, part.Start.TotalSeconds, 0.000001); // a sample is 125 microseconds
             Assert.InRange(part.Duration.TotalSeconds, longest / 4, longest);
             Assert.InRange(part.LoudestDb, -15, -10);
             if (part != split.Parts[0]) Assert.Contains(pauses, p => p.From + 0.1 < part.Start.TotalSeconds && part.Start.TotalSeconds < p.To - 0.1);
@@ -59,6 +59,41 @@ public sealed class SplitTests
         var split = Split(file, 6);
         Assert.Equal(RecordingTests.Done(file).Bytes, Assert.Single(split.Parts).Bytes);
         Assert.Equal((".wav", "audio/wav"), (split.Extension, split.ContentType));
+    }
+
+    /// <summary>No part may be longer than asked for, and a recording of exactly that length must stay whole, whatever binary fractions do to it.</summary>
+    [Fact]
+    public void A_recording_as_long_as_a_part_stays_whole()
+    {
+        foreach (var rate in (int[])[8_000, 16_000, 44_100, 48_000])
+            for (var seconds = 5; seconds < 40; seconds++)
+                foreach (var more in (int[])[0, 1])
+                {
+                    using var writer = new PartWriter(new(), rate, seconds + more / (double)rate, seconds, 1 << 20);
+                    writer.Write(new float[seconds * rate + more]);
+                    var parts = writer.Finish();
+                    Assert.Equal(1 + more, parts.Count);
+                    Assert.All(parts, p => Assert.InRange(p.Duration, TimeSpan.Zero, TimeSpan.FromSeconds(seconds)));
+                }
+    }
+
+    /// <summary>In stereo and through a change of rate the parts are still the whole recording, sample by sample.</summary>
+    [Fact]
+    public void Nothing_is_lost_or_repeated_at_a_cut()
+    {
+        var file = Speech(47);
+        var request = new RecordingRequest { SampleRate = 44_100, Channels = 2 };
+        var split = Split(file, 11, request);
+        Assert.Equal(Samples.Sound(RecordingTests.Done(file, request)), split.Parts.SelectMany(p => Samples.Sound(new(p.Bytes, default, default, true, 0, default))));
+        Assert.Equal(44_100, split.SampleRate);
+    }
+
+    [Fact]
+    public void All_parts_together_have_a_limit()
+    {
+        using var writer = new PartWriter(new(), Rate, 30, 5, 1 << 20);
+        writer.Write(new float[30 * Rate]);
+        Assert.InRange(writer.Length, 28 * Rate * 2, 30 * Rate * 2 + 500);
     }
 
     [Fact]

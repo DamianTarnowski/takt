@@ -45,6 +45,9 @@ public abstract record RecordingResult
     /// <param name="Source">What came in.</param>
     public sealed record Done(byte[] Bytes, RecordingOutput Output, TimeSpan Duration, bool Complete, double LoudestDb, RecordingInfo Source) : RecordingResult
     {
+        /// <summary>Samples a second in <see cref="Bytes"/>. Whoever gets <see cref="RecordingOutput.Pcm"/> has to be told.</summary>
+        public int SampleRate { get; init; }
+
         /// <summary>Where it begins in the source: more than zero when <see cref="RecordingRequest.TrimSilence"/> cut something off.</summary>
         public TimeSpan Start { get; init; }
 
@@ -55,7 +58,7 @@ public abstract record RecordingResult
         public string Extension => ExtensionOf(Output);
     }
 
-    /// <summary>The finished recording in several files, cut at pauses. Only <see cref="Recording.Split"/> returns it.</summary>
+    /// <summary>The finished recording in several files, cut in quiet moments. Only <see cref="Recording.Split"/> returns it.</summary>
     /// <param name="Parts">The files in order, at least one, without gaps and repetitions.</param>
     /// <param name="Output">Their format.</param>
     /// <param name="Duration">How long all of them play.</param>
@@ -63,6 +66,9 @@ public abstract record RecordingResult
     /// <param name="Source">What came in.</param>
     public sealed record Split(IReadOnlyList<RecordingPart> Parts, RecordingOutput Output, TimeSpan Duration, bool Complete, RecordingInfo Source) : RecordingResult
     {
+        /// <summary>Samples a second in every part. Whoever gets <see cref="RecordingOutput.Pcm"/> has to be told.</summary>
+        public int SampleRate { get; init; }
+
         /// <summary>Content type to store and serve the files with.</summary>
         public string ContentType => TypeOf(Output);
 
@@ -92,7 +98,7 @@ public abstract record RecordingResult
     };
 }
 
-/// <summary>One file of a recording cut at pauses.</summary>
+/// <summary>One file of a recording cut in several.</summary>
 /// <param name="Bytes">The encoded file, without metadata.</param>
 /// <param name="Start">Where it begins in the source. Add it to the times that speech-to-text gives.</param>
 /// <param name="Duration">How long it plays.</param>

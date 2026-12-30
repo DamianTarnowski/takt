@@ -56,7 +56,7 @@ public sealed class LimitTests
     {
         using var stream = new Samples.Trickle(new byte[5_000_000]);
         Assert.Equal(RecordingRejection.UnknownFormat, Assert.IsType<RecordingResult.Rejected>(await Recording.ProcessAsync(stream)).Reason);
-        Assert.InRange(stream.Given, 1, 1000);
+        Assert.InRange(stream.Given, 1, 10_000); // a piece of an MP3 may begin in the middle of a frame, so 8 KB are needed
     }
 
     [Theory, InlineData(RecordingOutput.Wav), InlineData(RecordingOutput.Flac), InlineData(RecordingOutput.Opus)]

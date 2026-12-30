@@ -1,0 +1,612 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using Xunit;
+
+namespace Takt.Tests;
+
+/// <summary>
+/// Files that are unusual, damaged or built to do harm. Each of these tests once failed: the file was read differently when measured and
+/// when decoded, a small damage took the rest of the recording with it, or a few bytes cost minutes of work.
+/// </summary>
+public sealed class ReaderTests
+{
+    // 1. Time that grows with the square of the size
+
+    [Fact]
+    public void Measuring_fragments_that_share_their_packets_ends_soon()
+    {
+        var file = SharedFragments(300_000, 5_000);
+        Soon(() => RecordingInfo.TryRead(file, out _), $"{file.Length} bytes");
+    }
+
+    [Fact]
+    public void Measuring_an_index_whose_groups_share_their_packets_ends_soon()
+    {
+        var file = SharedGroups(150_000, 10_000);
+        Soon(() => RecordingInfo.TryRead(file, out _), $"{file.Length} bytes");
+    }
+
+    // 2. FLAC
+
+    [Theory, InlineData(48_000, 1), InlineData(384_000, 8)]
+    public void A_flac_that_skips_numbers_plays_as_long_as_measured(int rate, int channels)
+    {
+        // Every block names a number a little less than a minute after the one before, and the decoder fills the gaps with silence.
+        var step = 59 * rate / 65_535;
+        var file = Flac(rate, channels, Enumerable.Range(0, 61).Select(i => i * Math.Min(step, 1000)));
+        Assert.True(RecordingInfo.TryRead(file, out var info));
+        var clock = Stopwatch.GetTimestamp();
+        var result = Recording.Process(file);
+        Note($"{file.Length} bytes, measured {info.Duration.TotalSeconds:F1} s, {Tell(result)}, {Stopwatch.GetElapsedTime(clock).TotalSeconds:F1} s of work");
+        var done = Assert.IsType<RecordingResult.Done>(result);
+        Assert.Equal(info.Duration.TotalSeconds, done.Duration.TotalSeconds, 0.1);
+    }
+
+    [Fact]
+    public void Gaps_in_a_flac_are_not_sound()
+    {
+        var file = Flac(384_000, 8, Enumerable.Range(0, 12).Select(i => i * 345));
+        var (clock, before) = (Stopwatch.GetTimestamp(), GC.GetAllocatedBytesForCurrentThread());
+        Same(file, 12 * 65_535 / 384_000.0, complete: false);
+        Note($"{file.Length} bytes, {Stopwatch.GetElapsedTime(clock).TotalSeconds:F1} s, {(GC.GetAllocatedBytesForCurrentThread() - before) >> 20} MB");
+        Assert.InRange(Stopwatch.GetElapsedTime(clock).TotalSeconds, 0, 2);
+    }
+
+    [Fact]
+    public void A_broken_block_of_a_flac_does_not_take_the_rest_with_it()
+    {
+        var file = Samples.File("tone.flac");
+        file[file.Length * 4 / 10] ^= 0x55;
+        Same(file, 3.0, 0.3);
+    }
+
+    [Fact]
+    public void A_flac_without_a_total_keeps_its_last_block_before_an_id3v1_tag()
+    {
+        byte[] file = [.. Samples.File("tone.flac"), .. "TAG"u8, .. new byte[125]];
+        file[21] &= 0xF0; // the total number of samples: 36 bits
+        file.AsSpan(22, 4).Clear();
+        Same(file, 3.002, 0.005, complete: true);
+    }
+
+    [Fact]
+    public void A_flac_behind_an_id3_tag_is_a_flac()
+    {
+        byte[] file = [.. Id3(2_000), .. Samples.File("tone.flac")];
+        Assert.True(RecordingInfo.TryRead(file, out var info), Tell(Recording.Process(file)));
+        Assert.Equal(RecordingFormat.Flac, info.Format);
+        Same(file);
+    }
+
+    // 3. MP3
+
+    [Fact]
+    public void An_mp3_whose_writer_was_killed_keeps_its_sound()
+    {
+        // FFmpeg puts zeros in the Xing frame and fills them in at the end.
+        var file = Samples.File("tone.mp3");
+        file.AsSpan(Xing(file) + 8, 8).Clear();
+        Same(file);
+    }
+
+    [Fact]
+    public void Two_mp3_files_put_together_play_one_after_another()
+    {
+        var file = Samples.File("tone.mp3");
+        Same([.. file, .. file], 6.0, 0.1, complete: true);
+    }
+
+    [Fact]
+    public void An_mp3_goes_on_behind_an_old_tag()
+    {
+        var frames = Bare(Samples.File("tone.mp3"));
+        Same([.. frames, .. "TAG"u8, .. new byte[125], .. frames]);
+    }
+
+    [Theory, InlineData(1_000), InlineData(-500)]
+    public void An_mp3_that_starts_in_the_middle_of_a_frame_or_with_zeros_is_an_mp3(int cut)
+    {
+        var frames = Bare(Samples.File("tone.mp3"));
+        Same(cut > 0 ? frames[cut..] : [.. new byte[-cut], .. frames], 3.0, 0.2);
+    }
+
+    [Fact]
+    public void An_mp3_with_a_tag_at_its_end_is_complete()
+    {
+        Same([.. Bare(Samples.File("tone.mp3")), .. Id3(100)], 3.048, 0.03, complete: true);
+    }
+
+    [Fact]
+    public void A_hole_in_an_mp3_is_as_long_as_measured()
+    {
+        // 8 kHz at 8 kb/s: 72 bytes hold 72 ms.
+        byte[] frame = [0xFF, 0xE3, 0x18, 0xC0, .. new byte[68]];
+        var rubbish = new byte[1_000_000];
+        Array.Fill(rubbish, (byte)1);
+        var frames = Enumerable.Repeat(frame, 14).SelectMany(b => b).ToArray();
+        Same([.. frames, .. rubbish, .. frames]);
+    }
+
+    // 4. Ogg
+
+    [Fact]
+    public void Lost_pages_are_as_long_as_measured()
+    {
+        // Every page says that nearly a minute is missing before it.
+        var file = new List<byte>(Start(1));
+        for (var i = 1; i <= 60; i++) file.AddRange(Page(1, i == 60 ? 4 : 0, i * 59 * 48_000L, 2 * i, Silence));
+        Same([.. file]);
+    }
+
+    [Fact]
+    public void One_lost_page_is_as_long_as_measured()
+    {
+        var file = Samples.File("firefox.ogg");
+        var (from, to) = (PageAt(file, 6), PageAt(file, 9));
+        Same([.. file[..from], .. file[to..]]);
+    }
+
+    [Fact]
+    public void Only_the_last_page_can_be_cut_by_its_position()
+    {
+        // The position is right on the first page and stands still afterwards.
+        var ten = Enumerable.Repeat(Silence, 10).ToArray();
+        var file = new List<byte>(Start(1));
+        for (var i = 0; i < 100; i++) file.AddRange(Page(1, i == 99 ? 4 : 0, 28_800, 2 + i, ten));
+        Same([.. file]);
+    }
+
+    [Fact]
+    public void Positions_counted_at_another_rate_give_the_length_of_the_packets()
+    {
+        var ten = Enumerable.Repeat(Silence, 10).ToArray();
+        var file = new List<byte>(Start(1));
+        for (var i = 1; i <= 20; i++) file.AddRange(Page(1, i == 20 ? 4 : 0, i * 28_800 / 3, 1 + i, ten));
+        Same([.. file], 12);
+    }
+
+    [Fact]
+    public void A_page_near_the_end_with_a_broken_size_does_not_take_the_next_ones_with_it()
+    {
+        // Twenty seconds of speech at 16 kb/s, a second in a page. The tenth page says that it is 12 KB long, more than the file still has.
+        var packet = new byte[40];
+        packet[0] = 0x08; // 20 ms
+        var file = new List<byte>(Start(1));
+        var broken = 0;
+        for (var i = 1; i <= 20; i++)
+        {
+            if (i == 15) broken = file.Count;
+            file.AddRange(Page(1, i == 20 ? 4 : 0, i * 48_000, 1 + i, [.. Enumerable.Repeat(packet, 50)]));
+        }
+        var bytes = file.ToArray();
+        bytes.AsSpan(broken + 27, 50).Fill(255);
+        Same(bytes, 19, 1.1);
+        Assert.True(RecordingInfo.TryRead(bytes, out var info));
+        Assert.Equal(19, info.Duration.TotalSeconds, 0.01);
+    }
+
+    [Fact]
+    public void An_empty_stream_does_not_hide_the_next_one()
+    {
+        byte[] file = [.. Start(1), .. Page(1, 4, 0, 2), .. Samples.File("firefox.ogg")];
+        Same(file, 5.004, 0.01);
+    }
+
+    [Fact]
+    public void A_broken_packet_in_ogg_is_noticed()
+    {
+        var file = new List<byte>(Start(1));
+        for (var i = 0; i < 20; i++) file.AddRange(Page(1, i == 19 ? 4 : 0, (i + 1) * 2_880, 2 + i, i == 5 ? [0x1B, 0x00] : Silence));
+        Assert.True(RecordingInfo.TryRead(file.ToArray(), out var info));
+        Note($"{info.Duration.TotalSeconds:F3} s, {Tell(Recording.Process(file.ToArray()))}");
+        Assert.False(info.Complete);
+    }
+
+    [Fact]
+    public void Streams_with_other_channels_one_after_another()
+    {
+        byte[] file = [.. Start(1), .. Page(1, 4, 2_880 * 10, 2, [.. Enumerable.Repeat(Silence, 10)]), .. Start(2, 2), .. Page(2, 4, 2_880 * 10, 2, [.. Enumerable.Repeat(Silence, 10)])];
+        Same(file);
+    }
+
+    private static void Soon(Action work, string about)
+    {
+        RecordingInfo.TryRead(Samples.File("tone.m4a"), out _);
+        var clock = Stopwatch.GetTimestamp();
+        work();
+        var time = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
+        Note($"{about}: {time:F0} ms");
+        Assert.InRange(time, 0, 1000);
+    }
+
+    [Fact]
+    public void Sixteen_streams_in_one_packet_are_refused()
+    {
+        // Channel mapping 255 with sixteen stereo streams, each of two bytes of silence. They cost as much as sixteen recordings.
+        byte[] head = [.. "OpusHead"u8, 1, 16, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 255, 16, 16, .. Enumerable.Range(0, 16).Select(i => (byte)i)];
+        byte[] packet = [.. Enumerable.Repeat<byte[]>([0xFC, 2, 0xFF, 0xFE], 15).SelectMany(b => b), 0xFC, 0xFF, 0xFE];
+        var file = new List<byte>([.. Page(1, 2, 0, 0, head), .. Page(1, 0, 0, 1, [.. "OpusTags"u8, 0, 0, 0, 0, 0, 0, 0, 0])]);
+        for (var i = 1; i <= 60; i++) file.AddRange(Page(1, i == 60 ? 4 : 0, i * 48_000, 1 + i, [.. Enumerable.Repeat(packet, 50)]));
+        Refused([.. file]);
+    }
+
+    // 5. MP4
+
+    [Fact]
+    public void The_limit_counts_what_has_to_be_decoded()
+    {
+        // One second is left after trimming, as QuickTime does it: the rest stays in the file.
+        var edits = Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, 0, 0, 0, 1, .. Big(48_000), .. Big(24_000), 0, 1, 0, 0]));
+        var file = Mp4(Packets("tone.m4a"), Description("tone.m4a"), edits: edits);
+        Same(file, 1);
+        Assert.Equal(RecordingRejection.TooLong, RecordingTests.Rejected(file, new() { MaxDuration = TimeSpan.FromSeconds(1.5) }));
+    }
+
+    [Fact]
+    public void Aac_that_cannot_be_decoded_is_not_measured()
+    {
+        // 96 kHz, as some recorders on Android write it: the core decoder ends at 48 kHz.
+        var file = Samples.File("tone.m4a");
+        var setup = file.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 5;
+        Note(Convert.ToHexString(file, setup, 5));
+        file[setup] = 0x10;                                             // AAC-LC, 96 kHz, one channel
+        file[setup + 1] = 0x08;
+        Refused(file);
+    }
+
+    [Fact]
+    public void An_empty_packet_does_not_take_the_rest_with_it()
+    {
+        var packets = Packets("tone.m4a");
+        packets.Insert(20, []);
+        Same(Mp4(packets, Description("tone.m4a")), 143 * 1024 / 48_000.0);
+    }
+
+    [Fact]
+    public void A_broken_packet_does_not_take_the_rest_with_it()
+    {
+        var packets = Packets("tone.m4a");
+        packets[20] = [.. packets[20].Select(b => (byte)~b)];
+        Same(Mp4(packets, Description("tone.m4a")), 142 * 1024 / 48_000.0);
+    }
+
+    [Fact]
+    public void Packets_with_another_description_are_left_out()
+    {
+        var (first, second) = (Packets("tone.m4a"), Packets("tone-apple-he.m4a"));
+        byte[] entries = [.. Description("tone.m4a")[16..], .. Description("tone-apple-he.m4a")[16..]];
+        var file = Mp4([.. first, .. second], Box("stsd"u8, [0, 0, 0, 0, 0, 0, 0, 2, .. entries]), first.Count);
+        Same(file, first.Count * 1024 / 48_000.0, complete: false);
+    }
+
+    [Fact]
+    public void Two_parts_chosen_by_an_edit_list_are_what_plays()
+    {
+        // From 0 to 0.5 s and from 2 to 2.5 s.
+        var edits = Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, 0, 0, 0, 2, .. Big(24_000), .. Big(0), 0, 1, 0, 0, .. Big(24_000), .. Big(96_000), 0, 1, 0, 0]));
+        Same(Mp4(Packets("tone.m4a"), Description("tone.m4a"), edits: edits), 1.0);
+    }
+
+    [Fact]
+    public void An_audio_entry_of_the_newer_kind_is_understood()
+    {
+        // ISO/IEC 14496-12, 12.2.3: AudioSampleEntryV1 has the same fields as the old one, only its number differs. The 16 bytes more are QuickTime's.
+        var table = Description("tone.m4a");
+        table[8] = 1;           // version of stsd
+        table[16 + 8 + 9] = 1;  // version of the entry
+        Same(Mp4(Packets("tone.m4a"), table), 142 * 1024 / 48_000.0);
+    }
+
+    [Fact]
+    public void The_second_track_of_a_fragment_without_a_place_is_refused()
+    {
+        // ISO/IEC 14496-12, 8.8.7: without a base in tfhd only the first track counts its places from the start of the fragment, the next
+        // from the end of the one before. We have seen no program that writes this, so it is enough that nothing false comes out.
+        var packets = Packets("tone.m4a");
+        var file = Movie(Box("stbl"u8, [.. Description("tone.m4a"), .. Box("stts"u8, new byte[8]), .. Box("stsz"u8, new byte[12]), .. Box("stsc"u8, new byte[8]), .. Box("stco"u8, new byte[8])]), extends: true);
+        var picture = new byte[5_000];
+        byte[] Fragment(int place) => Box("moof"u8, [.. Box("mfhd"u8, new byte[8]),
+            .. Box("traf"u8, [.. Box("tfhd"u8, [0, 0, 0, 0, .. Big(2)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(1), .. Big(place), .. Big(picture.Length)])]),
+            .. Box("traf"u8, [.. Box("tfhd"u8, [0, 0, 0, 0, .. Big(1)]), .. Box("trun"u8, [0, 0, 2, 1, .. Big(packets.Count), .. Big(0), .. packets.SelectMany(p => Big(p.Length))])])]);
+        file = [.. file, .. Fragment(Fragment(0).Length + 8), .. Box("mdat"u8, [.. picture, .. packets.SelectMany(p => p)])];
+        Assert.Equal(RecordingRejection.Damaged, RecordingTests.Rejected(file));
+    }
+
+    [Theory, InlineData("wide"), InlineData("free"), InlineData("mdat")]
+    public void An_old_quicktime_file_without_ftyp_is_recognised(string first)
+    {
+        var file = Samples.File("tone.m4a");
+        byte[] start = [0, 0, 0, 28, .. System.Text.Encoding.ASCII.GetBytes(first)];
+        start.CopyTo(file, 0);
+        Same(file, 3.002, 0.01);
+    }
+
+    // 6. WAV
+
+    [Theory, InlineData(12, 2), InlineData(20, 3)]
+    public void Wav_that_cannot_be_decoded_is_not_measured(short bits, short bytes) => Refused(Wav(bits, bytes, 48_000 * bytes));
+
+    [Fact]
+    public void A_wav_from_a_pipe_is_complete()
+    {
+        // Programs that cannot go back write a size of nearly two gigabytes.
+        var file = Wav(16, 2, 96_000);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(4), 0x7FFFF024);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(40), 0x7FFFF000);
+        Same(file, 1, complete: true);
+    }
+
+    private static byte[] Wav(short bits, short bytes, int size)
+    {
+        byte[] file = [.. "RIFF"u8, 0, 0, 0, 0, .. "WAVEfmt "u8, 16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0, 0, 0, (byte)bytes, 0, (byte)bits, 0, .. "data"u8, 0, 0, 0, 0, .. new byte[size]];
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(4), file.Length - 8);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(28), 48_000 * bytes);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(40), size);
+        return file;
+    }
+
+    // 7. WebM
+
+    [Fact]
+    public void A_broken_element_in_a_webm_does_not_take_the_rest_with_it()
+    {
+        var file = Samples.File("chrome.webm");
+        var block = file.AsSpan(20_000).IndexOf((ReadOnlySpan<byte>)[0xA3, 0x43]) + 20_000;
+        Note($"at {block} of {file.Length}");
+        file[block] = 0x01;
+        Same(file, 6, 1);
+    }
+
+    private static void Refused(byte[] file)
+    {
+        Assert.False(RecordingInfo.TryRead(file, out _));
+        Assert.Equal(RecordingRejection.UnsupportedCodec, RecordingTests.Rejected(file));
+    }
+
+    [Fact]
+    public void A_webm_with_a_broken_cluster_is_read_to_its_end()
+    {
+        // The size of the second cluster begins with a zero byte, which no size does. The search for the next cluster must not find it again.
+        byte[] cluster = [0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], block = [0xA3, 0x87, 0x81, 0, 0, 0x80, .. Silence];
+        byte[] ten = [.. Enumerable.Repeat(block, 10).SelectMany(b => b)];
+        Same(Samples.WebM(ten, [.. cluster[..4], 0, .. ten, .. cluster, .. ten]), 1.2, complete: false);
+        Assert.True(RecordingInfo.TryRead(Samples.WebM(ten, [.. cluster[..4], 0]), out _));
+        var many = Samples.WebM(ten, [.. Enumerable.Repeat(cluster[..4], 500_000).SelectMany(b => b)]);
+        Soon(() => RecordingInfo.TryRead(many, out _), $"{many.Length} bytes of clusters");
+    }
+
+    [Fact]
+    public void Only_the_first_sound_counts()
+    {
+        // The first track is AAC with six channels and the second a comment in stereo. A player would play the first, so we may not take the second.
+        var table = Description("tone.m4a");
+        var six = (byte[])table.Clone();
+        var setup = six.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x05, 0x80, 0x80, 0x80]) + 5;
+        six[setup + 1] = (byte)(six[setup + 1] & 0x87 | 6 << 3);
+        Refused(TwoTracks(six, table, group: 0));
+        Same(TwoTracks(six, table, group: 1), 142 * 1024 / 48_000.0); // the file itself says that it is the same sound
+
+        byte[] Entry(string codec) => [0xD7, 0x81, 1, 0x83, 0x81, 2, 0x86, (byte)(0x80 | codec.Length), .. System.Text.Encoding.ASCII.GetBytes(codec)];
+        var webm = Samples.WebM(Silence, 10);
+        var tracks = webm.AsSpan().IndexOf((ReadOnlySpan<byte>)[0x16, 0x54, 0xAE, 0x6B]);
+        var other = Entry("A_VORBIS");
+        webm[tracks + 4] += (byte)(other.Length + 2);
+        Refused([.. webm[..(tracks + 5)], 0xAE, (byte)(0x80 | other.Length), .. other, .. webm[(tracks + 5)..]]);
+    }
+
+    [Fact]
+    public void A_recording_as_long_as_the_limit_is_not_too_long()
+    {
+        // 12,500 frames of 24 ms are exactly five minutes, but their sum in binary fractions is a little more.
+        byte[] frame = [0xFF, 0xFB, 0x14, 0xC0, .. new byte[92]];
+        var file = Enumerable.Repeat(frame, 12_500).SelectMany(b => b).ToArray();
+        Assert.Equal(300, Assert.IsType<RecordingResult.Done>(Recording.Process(file, limits: new() { MaxDuration = TimeSpan.FromMinutes(5) })).Duration.TotalSeconds, 0.001);
+        Assert.Equal(RecordingRejection.TooLong, RecordingTests.Rejected(file, new() { MaxDuration = TimeSpan.FromMinutes(4.999) }));
+    }
+
+    [Fact]
+    public void What_an_editor_cut_out_does_not_come_back()
+    {
+        // The part between the two edits is another sound here: silence instead of the tone.
+        var packets = Packets("tone.m4a");
+        var file = Mp4(packets, Description("tone.m4a"), edits: Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, 0, 0, 0, 2, .. Big(24_000), .. Big(24_000), 0, 1, 0, 0, .. Big(24_000), .. Big(96_000), 0, 1, 0, 0])));
+        var request = new RecordingRequest { SampleRate = 48_000 };
+        var whole = Samples.Sound(RecordingTests.Done(Mp4(packets, Description("tone.m4a")), request));
+        Assert.Equal([.. whole[24_000..48_000], .. whole[96_000..120_000]], Samples.Sound(RecordingTests.Done(file, request)));
+        // Out of order: refused, because we would have to repeat the sound.
+        Refused(Mp4(packets, Description("tone.m4a"), edits: Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, 0, 0, 0, 2, .. Big(24_000), .. Big(96_000), 0, 1, 0, 0, .. Big(24_000), .. Big(0), 0, 1, 0, 0]))));
+    }
+
+    /// <summary>What is measured has to be what comes out.</summary>
+    private static void Same(byte[] file, double? seconds = null, double tolerance = 0.1, bool? complete = null)
+    {
+        var known = RecordingInfo.TryRead(file, out var info);
+        var clock = Stopwatch.GetTimestamp();
+        var result = Recording.Process(file);
+        Note($"{file.Length} bytes, measured {(known ? $"{info.Duration.TotalSeconds:F3} s, complete {info.Complete}" : "nothing")}, {Tell(result)}, {Stopwatch.GetElapsedTime(clock).TotalSeconds:F1} s of work");
+        Assert.True(known);
+        var done = Assert.IsType<RecordingResult.Done>(result);
+        Assert.Equal(info.Duration.TotalSeconds, done.Duration.TotalSeconds, 0.1);
+        if (seconds is { } expected) Assert.Equal(expected, done.Duration.TotalSeconds, tolerance);
+        if (complete is { } whole) Assert.Equal((whole, whole), (info.Complete, done.Complete));
+    }
+
+    private static readonly byte[] Silence = [0x18, 0xFF, 0xFE]; // 60 ms of Opus
+
+    private static byte[] Id3(int size) => [.. "ID3"u8, 4, 0, 0, (byte)(size >> 21 & 127), (byte)(size >> 14 & 127), (byte)(size >> 7 & 127), (byte)(size & 127), .. new byte[size]];
+
+    /// <summary>The frames of an MP3 alone, without tags and without the Xing frame.</summary>
+    private static byte[] Bare(byte[] file)
+    {
+        var sync = file.AsSpan(Xing(file)).IndexOf((ReadOnlySpan<byte>)[0xFF, 0xFB]);
+        return file[(Xing(file) + sync)..];
+    }
+
+    private static int Xing(byte[] file) => Math.Max(file.AsSpan(0, 500).IndexOf("Xing"u8), file.AsSpan(0, 500).IndexOf("Info"u8));
+
+    private static int PageAt(byte[] file, int wanted)
+    {
+        var at = 0;
+        for (; wanted > 0 && at < file.Length; wanted--)
+        {
+            var size = 27 + file[at + 26];
+            for (var i = 0; i < file[at + 26]; i++) size += file[at + 27 + i];
+            at += size;
+        }
+        return at;
+    }
+
+    /// <summary>The two header pages of an Opus stream.</summary>
+    private static byte[] Start(int serial, byte channels = 1) =>
+        [.. Page(serial, 2, 0, 0, [.. "OpusHead"u8, 1, channels, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0]), .. Page(serial, 0, 0, 1, [.. "OpusTags"u8, 0, 0, 0, 0, 0, 0, 0, 0])];
+
+    private static byte[] Page(int serial, int flags, long position, int number, params byte[][] packets)
+    {
+        byte[] page = [.. "OggS"u8, 0, (byte)flags, .. new byte[20], (byte)packets.Length, .. packets.Select(p => (byte)p.Length), .. packets.SelectMany(p => p)];
+        BinaryPrimitives.WriteInt64LittleEndian(page.AsSpan(6), position);
+        BinaryPrimitives.WriteInt32LittleEndian(page.AsSpan(14), serial);
+        BinaryPrimitives.WriteInt32LittleEndian(page.AsSpan(18), number);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(22), Takt.Containers.Ogg.Checksum(page));
+        return page;
+    }
+
+    private static void Note(string text) => TestContext.Current.TestOutputHelper?.WriteLine(text);
+
+    private static string Tell(RecordingResult result) => result is RecordingResult.Done done ? $"done {done.Duration.TotalSeconds:F3} s, complete {done.Complete}" : result.ToString();
+
+    // Building
+
+    /// <summary>One fragment with many runs of packets of one byte, all of which start at the first byte of the file.</summary>
+    private static byte[] SharedFragments(int packets, int runs)
+    {
+        var start = Samples.File("tone-fragments.mp4");
+        var end = start.AsSpan().IndexOf("moof"u8) - 4;
+        var id = start.AsSpan(start.AsSpan().IndexOf("tkhd"u8) + 16, 4);
+        byte[] about = Box("tfhd"u8, [0, 0, 0, 0x11, .. id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // packets of one byte, places counted from 0
+        var run = Box("trun"u8, [0, 0, 0, 1, .. Big(packets), 0, 0, 0, 0]);
+        var fragment = Box("moof"u8, Box("traf"u8, [.. about, .. Enumerable.Repeat(run, runs).SelectMany(b => b)]));
+        return [.. start[..end], .. fragment, .. Box("mdat"u8, new byte[packets])];
+    }
+
+    /// <summary>An index with many groups of packets of one byte, all of which start at the first byte of the file.</summary>
+    private static byte[] SharedGroups(int packets, int groups)
+    {
+        var table = Box("stbl"u8, [.. Description("tone.m4a"), .. Box("stsz"u8, [0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]),
+            .. Box("stsc"u8, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, .. Big(packets), 0, 0, 0, 1]), .. Box("stco"u8, [0, 0, 0, 0, .. Big(groups), .. new byte[4 * groups]])]);
+        return [.. Movie(table), .. Box("mdat"u8, new byte[packets])];
+    }
+
+    /// <summary>The box that describes the sound in one of the samples.</summary>
+    private static byte[] Description(string name) => Find(Samples.File(name), "stsd"u8);
+
+    private static byte[] Find(byte[] file, ReadOnlySpan<byte> name)
+    {
+        var at = file.AsSpan().IndexOf(name) - 4;
+        return file[at..(at + BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(at)))];
+    }
+
+    /// <summary>The packets of a sample, which lie there one after another.</summary>
+    private static List<byte[]> Packets(string name)
+    {
+        var file = Samples.File(name);
+        var sizes = Find(file, "stsz"u8);
+        var at = BinaryPrimitives.ReadInt32BigEndian(Find(file, "stco"u8).AsSpan(16));
+        var packets = new List<byte[]>();
+        for (var i = 20; i < sizes.Length; i += 4)
+        {
+            var size = BinaryPrimitives.ReadInt32BigEndian(sizes.AsSpan(i));
+            packets.Add(file[at..(at + size)]);
+            at += size;
+        }
+        return packets;
+    }
+
+    /// <summary>An MP4 with these packets in one group, or in two of which the second has the second description.</summary>
+    private static byte[] Mp4(List<byte[]> packets, byte[] description, int? turn = null, byte[]? edits = null)
+    {
+        byte[] Whole(int place) => Movie(Box("stbl"u8, [.. description, .. Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(packets.Count), .. Big(1024)]),
+            .. Box("stsz"u8, [0, 0, 0, 0, 0, 0, 0, 0, .. Big(packets.Count), .. packets.SelectMany(p => Big(p.Length))]),
+            .. turn is { } count ? Box("stsc"u8, [0, 0, 0, 0, .. Big(2), .. Big(1), .. Big(count), .. Big(1), .. Big(2), .. Big(packets.Count - count), .. Big(2)])
+                : Box("stsc"u8, [0, 0, 0, 0, .. Big(1), .. Big(1), .. Big(packets.Count), .. Big(1)]),
+            .. turn is { } first ? Box("stco"u8, [0, 0, 0, 0, .. Big(2), .. Big(place), .. Big(place + packets.Take(first).Sum(p => p.Length))])
+                : Box("stco"u8, [0, 0, 0, 0, .. Big(1), .. Big(place)])]), edits);
+        return [.. Whole(Whole(0).Length + 8), .. Box("mdat"u8, [.. packets.SelectMany(p => p)])];
+    }
+
+    /// <summary>The same packets as two tracks with these descriptions, both in one group of alternatives.</summary>
+    private static byte[] TwoTracks(byte[] first, byte[] second, byte group)
+    {
+        var (one, two) = (Mp4(Packets("tone.m4a"), first), Mp4(Packets("tone.m4a"), second));
+        byte[] Track(byte[] file, int more)
+        {
+            var track = Find(file, "trak"u8);
+            track[8 + 8 + 35] = group;
+            var place = track.AsSpan().IndexOf("stco"u8) + 12;
+            BinaryPrimitives.WriteInt32BigEndian(track.AsSpan(place), BinaryPrimitives.ReadInt32BigEndian(track.AsSpan(place)) + more);
+            return track;
+        }
+        var length = Find(two, "trak"u8).Length;
+        var movie = Find(one, "moov"u8);
+        var start = movie.AsSpan().IndexOf("trak"u8) - 4;
+        return [.. Find(one, "ftyp"u8), .. Box("moov"u8, [.. movie[8..start], .. Track(one, length), .. Track(two, length)]), .. Find(one, "mdat"u8)];
+    }
+
+    private static byte[] Movie(byte[] table, byte[]? edits = null, bool extends = false)
+    {
+        byte[] scale = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .. Big(48_000), 0, 0, 0, 0, 0, 0, 0, 0];
+        var media = Box("mdia"u8, [.. Box("mdhd"u8, scale), .. Box("hdlr"u8, [0, 0, 0, 0, 0, 0, 0, 0, .. "soun"u8, .. new byte[13]]), .. Box("minf"u8, [.. Box("smhd"u8, new byte[8]),
+            .. Box("dinf"u8, Box("dref"u8, [0, 0, 0, 0, .. Big(1), .. Box("url "u8, [0, 0, 0, 1])])), .. table])]);
+        var track = Box("trak"u8, [.. Box("tkhd"u8, [0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, .. Big(1), .. new byte[68]]), .. edits ?? [], .. media]);
+        return [.. Box("ftyp"u8, [.. "isom"u8, 0, 0, 2, 0, .. "isom"u8]), .. Box("moov"u8, [.. Box("mvhd"u8, [.. scale, .. new byte[76]]), .. track,
+            .. extends ? Box("mvex"u8, Box("trex"u8, [0, 0, 0, 0, .. Big(1), .. Big(1), .. new byte[12]])) : []])];
+    }
+
+    /// <summary>A FLAC of blocks of 65,535 equal samples with these numbers.</summary>
+    private static byte[] Flac(int rate, int channels, IEnumerable<int> numbers)
+    {
+        var info = new byte[34];
+        BinaryPrimitives.WriteUInt16BigEndian(info, 65_535);
+        BinaryPrimitives.WriteUInt16BigEndian(info.AsSpan(2), 65_535);
+        BinaryPrimitives.WriteUInt64BigEndian(info.AsSpan(10), (ulong)rate << 44 | (ulong)(channels - 1) << 41 | 7UL << 36);
+        using var file = new MemoryStream();
+        file.Write([.. "fLaC"u8, 0x80, 0, 0, 34, .. info]);
+        foreach (var number in numbers)
+        {
+            byte[] digits = number < 0x80 ? [(byte)number] : number < 0x800 ? [(byte)(0xC0 | number >> 6), (byte)(0x80 | number & 63)]
+                : [(byte)(0xE0 | number >> 12), (byte)(0x80 | number >> 6 & 63), (byte)(0x80 | number & 63)];
+            byte[] block = [0xFF, 0xF8, 0x70, (byte)(channels - 1 << 4), .. digits, 0xFF, 0xFE];
+            block = [.. block, (byte)Sum(block, 8, 0x07), .. new byte[2 * channels]];
+            var sum = Sum(block, 16, 0x8005);
+            file.Write([.. block, (byte)(sum >> 8), (byte)sum]);
+        }
+        return file.ToArray();
+    }
+
+    private static int Sum(byte[] data, int width, int polynomial)
+    {
+        var sum = 0;
+        foreach (var value in data)
+        {
+            sum ^= value << width - 8;
+            for (var bit = 0; bit < 8; bit++) sum = (sum & 1 << width - 1) != 0 ? sum << 1 ^ polynomial : sum << 1;
+            sum &= (1 << width) - 1;
+        }
+        return sum;
+    }
+
+    private static byte[] Big(int value)
+    {
+        var bytes = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(bytes, value);
+        return bytes;
+    }
+
+    private static byte[] Box(ReadOnlySpan<byte> name, ReadOnlySpan<byte> body)
+    {
+        var box = new byte[8 + body.Length];
+        BinaryPrimitives.WriteInt32BigEndian(box, box.Length);
+        name.CopyTo(box.AsSpan(4));
+        body.CopyTo(box.AsSpan(8));
+        return box;
+    }
+}

@@ -43,7 +43,7 @@ if (RecordingInfo.TryRead(bytes, out var info)) Console.WriteLine($"{info.Codec}
 
 ## Long recordings
 
-Services for speech-to-text limit the size of a file; 25 MB of 16 kHz WAV is 13 minutes. `Split` returns parts no longer than you ask for and cuts them in pauses, not in the middle of a word:
+Services for speech-to-text limit the size of a file; 25 MB of 16 kHz WAV is 13 minutes. `Split` returns parts no longer than you ask for. It cuts them in the quietest moment of the last 30 seconds or less, which in speech is a pause and not the middle of a word:
 
 ```csharp
 if (Recording.Split(bytes, longestPart: TimeSpan.FromMinutes(10)) is RecordingResult.Split split)
@@ -61,7 +61,7 @@ People press the button before they speak and let it go after. `TrimSilence` cut
 var result = Recording.Process(bytes, new() { TrimSilence = true, Output = RecordingOutput.Pcm, SampleRate = 24_000 });
 ```
 
-What counts as silence follows from the recording itself, because people are recorded at levels that differ by 30 dB. In a noisy place nothing is cut. `RecordingOutput.Pcm` gives samples without a header, for realtime APIs and models in the same process.
+What counts as silence follows from the recording itself, because people are recorded at levels that differ by 30 dB. In a noisy place nothing is cut. The recording is decoded twice, once to find the silence and once to write the rest. `RecordingOutput.Pcm` gives samples without a header, for realtime APIs and models in the same process.
 
 Live sound does not come as a file but in pieces of 20 to 100 ms. `PcmResampler` changes their rate on the way to a speech model and back. It adds 2.5 ms when the lower of the two rates is 16 kHz and 1.7 ms when it is 24 kHz, allocates nothing after the first pieces and does not mind a piece that ends in the middle of a sample:
 
@@ -69,6 +69,7 @@ Live sound does not come as a file but in pieces of 20 to 100 ms. `PcmResampler`
 var toModel = new PcmResampler(48_000, 24_000);      // one for each direction of each conversation
 await socket.SendAsync(toModel.Process(piece).ToArray(), ...);
 if (toModel.LevelDb > -45) StopTalking();            // the user cuts in
+await socket.SendAsync(toModel.Finish().ToArray(), ...);  // when the conversation ends: the last milliseconds
 ```
 
 Takt has no neural voice detection and no echo cancellation. Both would bring native libraries or models with them.

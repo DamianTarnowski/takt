@@ -22,13 +22,14 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
     private float[]? _held;                 // sound in which the cut will be chosen
     private int _holding;
     private long _start, _written;          // frames before this part and in it
+    private long _finished;                 // bytes of the finished parts
     private long _searchFrom;
     private MemoryStream? _file;
     private Sink? _sink;
     private Level? _level;
 
-    /// <summary>Bytes of the part being written.</summary>
-    public long Length => _file?.Length ?? 0;
+    /// <summary>Bytes of all parts so far.</summary>
+    public long Length => _finished + (_file?.Length ?? 0);
 
     /// <summary>How long the finished parts play.</summary>
     public TimeSpan Duration => TimeSpan.FromSeconds(_start / (double)rate);
@@ -82,13 +83,13 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
             // Parts of about the same length, so that the last one is not a lonely word. The search begins before the place where the
             // part should end and never reaches past the longest, also after the rest of the previous search, which is at most a third.
             // When this should be the last part, the search waits at the very end for sound that nobody expected.
-            var middle = left > most ? left / Math.Ceiling(left / (most - search / 2)) : most - search / 2;
-            _searchFrom = (long)((middle - search / 2) * rate);
-            part = Math.Min(left, middle + search / 2);
+            _searchFrom = (long)Math.Round(most * rate, 3) - _search; // rounded first: 6.999... seconds are 7
+            if (left > most) _searchFrom = Math.Min(_searchFrom, (long)((left / Math.Ceiling(left / (most - search / 2)) - search / 2) * rate));
+            part = Math.Min(left, (_searchFrom + _search) / (double)rate);
         }
         var header = request.Output == RecordingOutput.Wav ? 44 : 0;
         _file = new MemoryStream(request.Output is RecordingOutput.Wav or RecordingOutput.Pcm
-            ? (int)Math.Clamp(header + (long)Math.Ceiling(part * rate - 0.01) * 2 * _channels, header, Math.Min(Array.MaxLength, room)) : 0);
+            ? (int)Math.Clamp(header + (long)Math.Ceiling(part * rate - 0.01) * 2 * _channels, header, Math.Min(Engine.MostBytes, room)) : 0);
         _sink = Sink.Open(_file, request, rate);
         _level = new Level(rate, _channels);
         _written = 0;
@@ -107,6 +108,7 @@ internal sealed class PartWriter(RecordingRequest request, int rate, double expe
         _parts.Add(new(_file!.Length == _file.Capacity ? _file.GetBuffer() : _file.ToArray(),
             offset + TimeSpan.FromSeconds(_start / (double)rate), TimeSpan.FromSeconds(_written / (double)rate), _level!.Decibels));
         _start += _written;
+        _finished += _file.Length;
         Dispose();
     }
 

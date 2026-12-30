@@ -9,7 +9,8 @@ namespace Takt;
 /// </summary>
 /// <remarks>
 /// The sound comes out a little later than it went in, because the filter has to look 40 samples of the lower rate ahead: 5 ms at 8 kHz,
-/// 2.5 ms at 16 kHz, 1.7 ms at 24 kHz. After the first pieces nothing is allocated, unless a piece is longer than all before it.
+/// 2.5 ms at 16 kHz, 1.7 ms at 24 kHz. After the first pieces nothing is allocated, unless a piece is longer than all before it. Neither
+/// is promised for rates with hardly any common divisor, for example 44,100 and 48,001.
 /// </remarks>
 public sealed class PcmResampler
 {
@@ -47,7 +48,10 @@ public sealed class PcmResampler
     /// </summary>
     public double LevelDb { get; private set; } = -120;
 
-    /// <summary>Takes a piece of any length, also one that ends in the middle of a sample, and returns what is ready.</summary>
+    /// <summary>
+    /// Takes a piece, also one that ends in the middle of a sample, and returns what is ready. The rest of that sample has to come with the
+    /// next piece.
+    /// </summary>
     /// <returns>Sound that is valid until the next call. Empty when the piece was too short to give any.</returns>
     /// <exception cref="InvalidOperationException">After <see cref="Finish"/>.</exception>
     public ReadOnlySpan<byte> Process(ReadOnlySpan<byte> pcm)
@@ -80,10 +84,11 @@ public sealed class PcmResampler
     /// <summary>The same for samples between −1 and 1, as an AudioWorklet of a browser gives them.</summary>
     /// <returns>Sound that is valid until the next call.</returns>
     /// <exception cref="ArgumentException">Stereo with an odd number of samples.</exception>
-    /// <exception cref="InvalidOperationException">After <see cref="Finish"/>.</exception>
+    /// <exception cref="InvalidOperationException">After <see cref="Finish"/>, or after bytes that ended in the middle of a sample.</exception>
     public ReadOnlySpan<byte> Process(ReadOnlySpan<float> samples)
     {
         if (samples.Length % _channels != 0) throw new ArgumentException("The last frame is not whole.", nameof(samples));
+        if (_cutBytes > 0) throw new InvalidOperationException("The last piece of bytes ended in the middle of a sample.");
         Begin();
         double sum = 0;
         long count = 0;
@@ -98,7 +103,7 @@ public sealed class PcmResampler
         return Ready(sum, count);
     }
 
-    /// <summary>The last few milliseconds, when no more sound will come.</summary>
+    /// <summary>The last few milliseconds, when no more sound will come. A sample whose rest never came is dropped.</summary>
     /// <returns>Sound that is valid as long as this object.</returns>
     /// <exception cref="InvalidOperationException">When called again.</exception>
     public ReadOnlySpan<byte> Finish()
@@ -133,7 +138,7 @@ public sealed class PcmResampler
     private void Give(ReadOnlySpan<float> samples)
     {
         var bytes = samples.Length * 2;
-        if (_output.Length < _filled + bytes) Array.Resize(ref _output, (_filled + bytes) * 2);
+        if (_output.Length < _filled + bytes) Array.Resize(ref _output, (int)Math.Clamp((_filled + bytes) * 2L, 0, Math.Max(Array.MaxLength, _filled + bytes)));
         Pcm16.Write(samples, _output.AsSpan(_filled));
         _filled += bytes;
     }

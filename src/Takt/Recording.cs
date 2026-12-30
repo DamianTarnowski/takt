@@ -5,8 +5,6 @@ namespace Takt;
 /// <summary>Turns an uploaded file into a recording that is safe to store, play and transcribe.</summary>
 public static class Recording
 {
-    private const int HeaderBytes = 64; // enough to recognise every format
-
     /// <summary>Checks the file against the limits, then decodes, mixes, resamples and encodes it.</summary>
     /// <exception cref="ArgumentException">The request itself makes no sense. A bad file never throws.</exception>
     public static RecordingResult Process(ReadOnlyMemory<byte> data, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default) =>
@@ -14,7 +12,8 @@ public static class Recording
 
     /// <summary>
     /// Does the same as <see cref="Process(ReadOnlyMemory{byte}, RecordingRequest?, RecordingLimits?, CancellationToken)"/>, but returns
-    /// files that play no longer than <paramref name="longestPart"/>, as <see cref="RecordingResult.Split"/>. The cuts fall in pauses.
+    /// files that play no longer than <paramref name="longestPart"/>, as <see cref="RecordingResult.Split"/>. Every cut falls in the
+    /// quietest moment of a stretch of up to 30 seconds, which in speech is a pause. The search does not go beyond that stretch.
     /// Services for speech-to-text limit the size of one file, and several parts can be transcribed at once.
     /// </summary>
     /// <exception cref="ArgumentException">The request itself makes no sense, or a part would be shorter than 5 seconds. A bad file never throws.</exception>
@@ -60,7 +59,7 @@ public static class Recording
             {
                 if (buffer.Length + read > limits.MaxBytes) return TooManyBytes(limits);
                 buffer.Write(chunk, 0, read);
-                if (looked || buffer.Length < HeaderBytes) continue;
+                if (looked || !Track.IsCertain(buffer.GetBuffer().AsSpan(0, (int)buffer.Length))) continue;
                 looked = true;
                 if (CheckStart(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), limits) is { } no) return no;
             }

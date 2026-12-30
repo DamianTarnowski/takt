@@ -11,6 +11,7 @@ internal static class Mp4
 {
     private const int AacFrames = 1024;
     private const int MostBroken = 10_000; // an index may name the same broken packet billions of times
+    private const int MostEdits = 10_000;
 
     private sealed class State
     {
@@ -20,6 +21,18 @@ internal static class Mp4
         public long EditStart = -1, EditLength = -1, Scale, MovieScale;
         public int DefaultSize;
         public int Broken;
+        public long Count;             // packets named so far
+        public string? Problem;        // with the edit list
+    }
+
+    /// <summary>Old QuickTime files begin with the sound itself or with an empty box instead of saying what they are.</summary>
+    public static bool Matches(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 12) return false;
+        var name = data[4..8];
+        if (name.SequenceEqual("ftyp"u8) || name.SequenceEqual("moov"u8)) return true;
+        return BinaryPrimitives.ReadUInt32BigEndian(data) is 0 or 1 or >= 8
+            && (name.SequenceEqual("mdat"u8) || name.SequenceEqual("wide"u8) || name.SequenceEqual("free"u8) || name.SequenceEqual("skip"u8));
     }
 
     public static void Read(ReadOnlySpan<byte> data, Track track)
@@ -52,6 +65,7 @@ internal static class Mp4
 
     private static void Finish(State state, ReadOnlySpan<byte> data, Track track)
     {
+        if (track.Parts.Count > 0) { ChooseParts(track); return; }
         var start = state is { EditStart: > 0, Scale: > 0 } ? state.EditStart / (double)state.Scale : 0;
         if (track.Codec == RecordingCodec.Opus)
         {
@@ -61,7 +75,7 @@ internal static class Mp4
             start = Math.Max(start, preSkip / (double)OpusPacket.Rate);
             var skip = (long)Math.Round(start * OpusPacket.Rate);
             var gone = 0;
-            for (; skip > ushort.MaxValue && gone < track.Packets.Count; gone++) skip -= OpusPacket.Frames(data.Slice(track.Packets[gone].Offset, track.Packets[gone].Length));
+            for (; skip > ushort.MaxValue && gone < track.Packets.Count; gone++) skip -= track.Packets[gone].Frames;
             track.Packets.RemoveRange(0, gone);
             BinaryPrimitives.WriteUInt16LittleEndian(track.Setup.AsSpan(10), (ushort)Math.Min(skip, ushort.MaxValue));
         }
@@ -71,23 +85,28 @@ internal static class Mp4
         {
             played = length;
             track.Frames = (long)Math.Round(length * track.SampleRate);
-            if (track.Codec == RecordingCodec.Opus) CutEnd(track.Seconds - start - length, data, track);
+            if (track.Codec == RecordingCodec.Opus) track.CutEnd((long)Math.Round((track.Seconds - start - length) * OpusPacket.Rate));
         }
         track.Trim(track.Seconds - played);
     }
 
-    /// <summary>Leaves out the packets after the end of the edit list, and the end of the last one that stays.</summary>
-    private static void CutEnd(double seconds, ReadOnlySpan<byte> data, Track track)
+    /// <summary>
+    /// Several parts of the track one after another, as an editor leaves them that only marks what was cut out. What lies between them
+    /// must not come out, because somebody wanted it gone. The decoder drops the pre-skip of Opus by itself.
+    /// </summary>
+    private static void ChooseParts(Track track)
     {
-        var rest = (long)Math.Round(seconds * OpusPacket.Rate);
-        while (rest > 0 && track.Packets.Count > 0)
+        double skipped = 0, played = 0;
+        if (track.Codec == RecordingCodec.Opus && OpusPacket.ReadHead(track.Setup, out _, out var preSkip)) skipped = preSkip / (double)OpusPacket.Rate;
+        for (var i = 0; i < track.Parts.Count; i++)
         {
-            var last = track.Packets[^1];
-            var frames = OpusPacket.Frames(data.Slice(last.Offset, last.Length));
-            if (frames > rest) track.Packets[^1] = last with { DropFrames = (int)rest };
-            else track.Packets.RemoveAt(track.Packets.Count - 1);
-            rest -= frames;
+            var (from, to) = track.Parts[i];
+            from = Math.Clamp(from, skipped, Math.Max(skipped, track.Seconds));
+            to = Math.Clamp(to, from, Math.Max(from, track.Seconds));
+            played += to - from;
+            track.Parts[i] = (from - skipped, to - skipped);
         }
+        track.Trim(track.Seconds - played);
     }
 
     /// <summary>A box: four bytes of size, four of name, and the size again in eight when the first is 1. Zero means "to the end".</summary>
@@ -123,6 +142,7 @@ internal static class Mp4
         var movieScale = ReadScale(Find(movie, "mvhd"u8.Tag)); // looked up once, because there may be a million tracks
         fragments = !extends.IsEmpty;
         string? other = null;
+        var group = 0;
         for (var at = 0; at < movie.Length;)
         {
             if (!ReadBox(movie[at..], out var name, out var header, out var size) || size > movie.Length - at) break;
@@ -134,8 +154,17 @@ internal static class Mp4
             if (kind.Length < 12 || !kind[8..12].SequenceEqual("soun"u8)) continue;
             var table = Find(Find(media, "minf"u8.Tag), "stbl"u8.Tag);
             var state = new State { Id = ReadId(Find(box, "tkhd"u8.Tag)), Scale = ReadScale(Find(media, "mdhd"u8.Tag)), MovieScale = movieScale };
-            if (ReadCodec(Find(table, "stsd"u8.Tag), state, track) is { } problem) { other ??= problem; continue; }
-            ReadEdits(Find(Find(box, "edts"u8.Tag), "elst"u8.Tag), state);
+            // The first sound in the file is what players play. Another one can be a comment or another language, unless the file itself
+            // says that it is the same in another codec.
+            var alternative = ReadGroup(Find(box, "tkhd"u8.Tag));
+            if (other is not null && (group == 0 || alternative != group)) continue;
+            if (ReadCodec(Find(table, "stsd"u8.Tag), state, track) is { } problem)
+            {
+                if (other is null) (other, group) = (problem, alternative);
+                continue;
+            }
+            ReadEdits(Find(Find(box, "edts"u8.Tag), "elst"u8.Tag), state, track);
+            if (state.Problem is not null) { track.Unsupported(state.Problem); return null; }
             if (state.EditStart < 0) ReadGapless(Find(movie, "udta"u8.Tag), state);
             state.DefaultSize = ReadDefaultSize(extends, state.Id);
             ReadTable(table, data, state, track);
@@ -149,6 +178,13 @@ internal static class Mp4
     {
         var at = box.Length > 0 && box[0] == 1 ? 20 : 12;
         return box.Length >= at + 4 ? BinaryPrimitives.ReadInt32BigEndian(box[at..]) : 0;
+    }
+
+    /// <summary>Tracks with the same number, unless it is zero, are the same thing to choose from.</summary>
+    private static int ReadGroup(ReadOnlySpan<byte> box)
+    {
+        var at = box.Length > 0 && box[0] == 1 ? 46 : 34;
+        return box.Length >= at + 2 ? BinaryPrimitives.ReadUInt16BigEndian(box[at..]) : 0;
     }
 
     private static long ReadScale(ReadOnlySpan<byte> box)
@@ -169,21 +205,30 @@ internal static class Mp4
         return 0;
     }
 
-    /// <summary>The first edit that plays something: where the sound starts in the track and how long it goes on.</summary>
-    private static void ReadEdits(ReadOnlySpan<byte> box, State state)
+    /// <summary>The edits that play something: where the sound starts in the track and how long it goes on.</summary>
+    private static void ReadEdits(ReadOnlySpan<byte> box, State state, Track track)
     {
         if (box.Length < 8) return;
         var wide = box[0] == 1;
         var step = wide ? 20 : 12;
-        var count = BinaryPrimitives.ReadUInt32BigEndian(box[4..]);
+        long count = BinaryPrimitives.ReadUInt32BigEndian(box[4..]);
+        var parts = track.Parts;
         for (var at = 8; count > 0 && at + step <= box.Length; at += step, count--)
         {
             var length = wide ? BinaryPrimitives.ReadInt64BigEndian(box[at..]) : BinaryPrimitives.ReadUInt32BigEndian(box[at..]);
             var start = wide ? BinaryPrimitives.ReadInt64BigEndian(box[(at + 8)..]) : BinaryPrimitives.ReadInt32BigEndian(box[(at + 4)..]);
             if (start < 0) continue; // silence before the sound
-            (state.EditStart, state.EditLength) = (start, count == 1 ? length : -1);
-            return;
+            if (state.EditStart < 0) (state.EditStart, state.EditLength) = (start, length);
+            if (state.Scale == 0 || state.MovieScale == 0) return;
+            // A length of zero means "to the end" in a file that was still being written.
+            var from = start / (double)state.Scale;
+            var to = length > 0 ? from + length / (double)state.MovieScale : double.MaxValue;
+            // Lengths are rounded to the scale of the movie, so the next part may seem to begin a little before the end of the last one.
+            if (parts.Count > 0 && from < parts[^1].To - 1.0 / state.MovieScale) { state.Problem = "an edit list that repeats or reorders the sound"; return; }
+            if (parts.Count == MostEdits) { state.Problem = "an edit list that is too long"; return; }
+            parts.Add((parts.Count > 0 ? Math.Max(from, parts[^1].To) : from, to));
         }
+        if (parts.Count == 1) parts.Clear(); // the ordinary case, which the decoder can do by itself
     }
 
     /// <summary>
@@ -208,9 +253,9 @@ internal static class Mp4
         if (box.Length < 16 || !ReadBox(box[8..], out var name, out var header, out var size) || size > box.Length - 8) return "no codec description";
         var entry = box.Slice(8 + header, (int)size - header);
         if (entry.Length < 28) return "no codec description";
-        // QuickTime puts more fields before the boxes, depending on the version.
+        // QuickTime puts more fields before the boxes, depending on the version. ISO has its own version 1 without them, in a table of version 1.
         var version = BinaryPrimitives.ReadUInt16BigEndian(entry[8..]);
-        var boxes = entry[Math.Min(entry.Length, 28 + (version switch { 1 => 16, 2 => 36, _ => 0 }))..];
+        var boxes = entry[Math.Min(entry.Length, 28 + (version switch { 1 when box[0] == 0 => 16, 2 => 36, _ => 0 }))..];
         if (name == "Opus"u8.Tag)
         {
             var opus = Find(boxes, "dOps"u8.Tag);
@@ -223,6 +268,7 @@ internal static class Mp4
             head.AsSpan(10, 2).Reverse();
             head.AsSpan(12, 4).Reverse();
             head.AsSpan(16, 2).Reverse();
+            if (!OpusPacket.ReadHead(head, out _, out _)) return "an Opus description with too many streams";
             (track.Codec, track.SampleRate, track.Channels, track.Setup, state.PacketRate) = (RecordingCodec.Opus, OpusPacket.Rate, opus[1], head, OpusPacket.Rate);
             return null;
         }
@@ -293,7 +339,7 @@ internal static class Mp4
             kind = bits.Kind();
         }
         var shortFrames = bits.Take(1) == 1;                  // 960 instead of 1024
-        return kind == 2 && !shortFrames && channels is 1 or 2 && rate is >= 7_000 and <= 96_000 && output is >= 7_000 and <= 96_000;
+        return kind == 2 && !shortFrames && channels is 1 or 2 && rate is >= 8_000 and <= 48_000 && output is >= 7_000 and <= 96_000;
     }
 
     private ref struct Bits(ReadOnlySpan<byte> data)
@@ -330,15 +376,19 @@ internal static class Mp4
         long groupCount = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(groups[4..]), (groups.Length - 8) / 12);
         long group = 0, each = 0;
         var index = 0;
+        var own = true; // whether the packets are of the kind that the first description describes
         for (var place = 0; place < placeCount && left > 0; place++)
         {
             while (group < groupCount && BinaryPrimitives.ReadUInt32BigEndian(groups[(8 + (int)group * 12)..]) <= place + 1)
-                each = BinaryPrimitives.ReadUInt32BigEndian(groups[(12 + (int)group++ * 12)..]);
+            {
+                each = BinaryPrimitives.ReadUInt32BigEndian(groups[(12 + (int)group * 12)..]);
+                own = BinaryPrimitives.ReadUInt32BigEndian(groups[(16 + (int)group++ * 12)..]) <= 1;
+            }
             var offset = wide ? BinaryPrimitives.ReadInt64BigEndian(places[(8 + place * 8)..]) : BinaryPrimitives.ReadUInt32BigEndian(places[(8 + place * 4)..]);
             for (var i = 0L; i < each && left > 0; i++, left--)
             {
                 var size = same != 0 ? same : BinaryPrimitives.ReadUInt32BigEndian(sizes[(12 + index++ * 4)..]);
-                if (!AddPacket(data, offset, size, state, track)) return;
+                if (!AddPacket(data, offset, size, own, state, track)) return;
                 offset += size;
             }
         }
@@ -387,7 +437,7 @@ internal static class Mp4
             {
                 if (step > 0 && field + step > box.Length) { track.Complete = false; break; }
                 var length = (flags & 0x200) != 0 ? BinaryPrimitives.ReadUInt32BigEndian(box[(field + before)..]) : usual;
-                if (!AddPacket(data, offset, length, state, track)) return track.Verdict == Verdict.Fine;
+                if (!AddPacket(data, offset, length, true, state, track)) return track.Verdict == Verdict.Fine;
                 offset += length;
             }
         }
@@ -395,12 +445,15 @@ internal static class Mp4
     }
 
     /// <summary>False when there is no point in going on: the packet lies outside the file or the recording is over the limit.</summary>
-    private static bool AddPacket(ReadOnlySpan<byte> data, long offset, long size, State state, Track track)
+    private static bool AddPacket(ReadOnlySpan<byte> data, long offset, long size, bool own, State state, Track track)
     {
-        if (size <= 0 || offset < 0 || offset > data.Length - size) { track.Complete = false; return false; }
+        // Every packet has at least one byte of its own, so an index with more packets than that names the same ones over and over.
+        if (++state.Count > data.Length) { track.Damaged("the index names more packets than the file can hold"); return false; }
+        if (size == 0 || !own) { track.Complete = false; return true; }
+        if (offset < 0 || offset > data.Length - size) { track.Complete = false; return false; }
         var frames = state.PacketFrames > 0 ? state.PacketFrames : OpusPacket.Frames(data.Slice((int)offset, (int)size));
         if (frames == 0) { track.Complete = false; return ++state.Broken < MostBroken; }
-        return track.Add(frames / (double)state.PacketRate, new((int)offset, (int)size));
+        return track.Add(frames / (double)state.PacketRate, new((int)offset, (int)size, frames));
     }
 
     extension(ReadOnlySpan<byte> name)

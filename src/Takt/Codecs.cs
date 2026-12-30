@@ -14,9 +14,17 @@ internal static class Codecs
     // Written out one by one so that a trimmed program carries nothing else.
     private static readonly AudioCodecRegistry Registry = new AudioCodecRegistry().AddWav().AddFlac().AddMp3().AddOgg().AddOpus().AddVorbis().AddAac();
 
-    public static IAudioDecoder Open(ReadOnlyMemory<byte> data, Track track) => track.Format is RecordingFormat.WebM or RecordingFormat.Mp4
-        ? Registry.GetCodec(track.Codec == RecordingCodec.Opus ? CodecId.Opus : CodecId.Aac).CreateDecoder(new PacketSource(data, track), Limits)
+    public static IAudioDecoder Open(ReadOnlyMemory<byte> data, Track track) => track.Packets.Count > 0
+        ? Registry.GetCodec(Id(track.Codec)).CreateDecoder(new PacketSource(data, track), Limits)
         : AudioDecoder.Open(AsStream(data), Registry, Limits);
+
+    private static CodecId Id(RecordingCodec codec) => codec switch
+    {
+        RecordingCodec.Opus => CodecId.Opus,
+        RecordingCodec.Aac => CodecId.Aac,
+        RecordingCodec.Mp3 => CodecId.Mp3,
+        _ => CodecId.Flac,
+    };
 
     public static IResampler Resampler(int from, int to, int channels)
     {
@@ -30,30 +38,36 @@ internal static class Codecs
     /// <summary>Hands over the packets found while measuring, so there is no second reader that could understand the file differently.</summary>
     private sealed class PacketSource(ReadOnlyMemory<byte> data, Track track) : IPacketSource
     {
-        private static readonly byte[] NoTags = [.. "OpusTags"u8, 0, 0, 0, 0, 0, 0, 0, 0];
-        private readonly bool _opus = track.Codec == RecordingCodec.Opus;
-        private int _next = track.Codec == RecordingCodec.Opus ? -2 : 0;
+        private readonly byte[][] _headers = track.Codec switch
+        {
+            RecordingCodec.Opus => [track.Setup, NoTags],
+            RecordingCodec.Flac => [track.Setup],
+            _ => [],
+        };
+        private readonly ReadOnlyMemory<byte> _joined = track.Joined.GetBuffer();
+        private int _next;
 
-        public CodecId Codec => _opus ? CodecId.Opus : CodecId.Aac;
-        public long LengthFrames => _opus ? -1 : track.Frames;
+        public CodecId Codec => Id(track.Codec);
+        public long LengthFrames => track.Codec == RecordingCodec.Aac ? track.Frames : -1;
         public bool CanSeek => false;
-        public ReadOnlyMemory<byte> CodecConfig => _opus ? default : track.Setup;
+        public ReadOnlyMemory<byte> CodecConfig => track.Codec == RecordingCodec.Aac ? track.Setup : default;
         public int SampleRate => track.SampleRate;
         public int Channels => track.Channels;
-        public int PrimingFrames => _opus ? 0 : track.Priming;
+        public int PrimingFrames => track.Priming;
 
         public bool TryReadPacket(out PacketView packet)
         {
             packet = default;
-            if (_next < 0)
+            var at = _next - _headers.Length;
+            if (at >= track.Packets.Count) return false;
+            _next++;
+            if (at < 0)
             {
-                packet = new(_next == -2 ? track.Setup : NoTags, -1, true);
-                _next++;
+                packet = new(_headers[^-at], -1, true);
                 return true;
             }
-            if (_next >= track.Packets.Count) return false;
-            var (offset, length, drop) = track.Packets[_next++];
-            packet = new(data.Span.Slice(offset, length), -1, false, 0, 0, drop);
+            var next = track.Packets[at];
+            packet = new((next.Joined ? _joined : data).Span.Slice(next.Offset, next.Length), -1, next.Header, 0, 0, next.DropFrames);
             return true;
         }
 
@@ -61,6 +75,9 @@ internal static class Codecs
 
         public void Dispose() { }
     }
+
+    /// <summary>An Opus stream needs a page of tags after its header. This one is empty.</summary>
+    public static readonly byte[] NoTags = [.. "OpusTags"u8, 0, 0, 0, 0, 0, 0, 0, 0];
 
     public sealed class Flac(MemoryStream file, int channels, int rate) : Sink
     {

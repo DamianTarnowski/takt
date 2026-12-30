@@ -85,6 +85,39 @@ public sealed class VoiceTests
     }
 
     [Fact]
+    public void A_click_does_not_make_quiet_speech_look_like_silence()
+    {
+        // Silence, a loud click after half a second, a quiet word and then a louder one, 30 dB apart.
+        var file = Message(3.5, 0, 0, 0, -200);
+        for (var i = 0; i < 160; i++) Put(Rate / 2 + i, i % 2 == 0 ? 30_000 : -30_000);
+        for (var i = 0; i < Rate / 2; i++) Put(Rate + i, (int)(64 * Math.Sin(i * 0.2)));
+        for (var i = 0; i < Rate; i++) Put(2 * Rate + i, (int)(2048 * Math.Sin(i * 0.2)));
+        Assert.Equal(0.75, RecordingTests.Done(file, new() { TrimSilence = true }).Start.TotalSeconds, 0.021);
+
+        void Put(int at, int value) => BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + at * 2), (short)value);
+    }
+
+    [Fact]
+    public void A_word_at_the_very_end_is_heard()
+    {
+        // 80 ms of sound, less than the tenth of a second in which the level is measured.
+        Assert.InRange(RecordingTests.Done(Message(8.295, 0.08, 0, -12, -200)).LoudestDb, -14, -12);
+        var split = Assert.IsType<RecordingResult.Split>(Recording.Split(Message(8.295, 0.08, 0, -12, -200), TimeSpan.FromSeconds(6)));
+        Assert.InRange(split.Parts[^1].LoudestDb, -14, -12);
+        Assert.Equal(-120, split.Parts[0].LoudestDb);
+    }
+
+    [Fact]
+    public void The_result_says_its_rate()
+    {
+        var file = Message(0, 1, 0, -20, -60);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(24), 384_000);
+        Assert.Equal(192_000, RecordingTests.Done(file, new() { Output = RecordingOutput.Pcm, SampleRate = null }).SampleRate);
+        Assert.Equal(16_000, RecordingTests.Done(file).SampleRate);
+        Assert.Equal(48_000, RecordingTests.Done(file, new() { Output = RecordingOutput.Opus }).SampleRate);
+    }
+
+    [Fact]
     public void Parts_know_where_they_were_before_trimming()
     {
         var split = Assert.IsType<RecordingResult.Split>(Recording.Split(Message(3, 14, 3, -20, -70), TimeSpan.FromSeconds(10), new() { TrimSilence = true }));
@@ -168,6 +201,10 @@ public sealed class VoiceTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new PcmResampler(48_000, 200_000));
         Assert.Throws<ArgumentOutOfRangeException>(() => new PcmResampler(48_000, 16_000, 3));
         Assert.Throws<ArgumentException>(() => { new PcmResampler(48_000, 16_000, 2).Process(new float[3]); });
+        var halved = new PcmResampler(16_000, 16_000);
+        halved.Process(new byte[3]);
+        Assert.Throws<InvalidOperationException>(() => { halved.Process(new float[1]); });
+        Assert.Equal(2, halved.Process(new byte[1]).Length);
         var finished = new PcmResampler(48_000, 16_000);
         finished.Finish();
         Assert.Throws<InvalidOperationException>(() => { finished.Process(new byte[2]); });

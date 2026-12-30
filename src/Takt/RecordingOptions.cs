@@ -49,7 +49,7 @@ public enum RecordingOutput
 
     /// <summary>
     /// Bare 16-bit little-endian samples without a header, for programs that take samples: realtime voice APIs or a speech model in the
-    /// same process. The receiver has to know the rate and the number of channels.
+    /// same process. The receiver has to be told the rate and the number of channels.
     /// </summary>
     Pcm,
 }
@@ -63,7 +63,10 @@ public sealed record RecordingRequest
     /// <summary>Output format.</summary>
     public RecordingOutput Output { get; init; } = RecordingOutput.Wav;
 
-    /// <summary>Samples a second, from 8,000 to 192,000; null keeps the rate of the source. Opus ignores it and always uses 48,000.</summary>
+    /// <summary>
+    /// Samples a second, from 8,000 to 192,000; null keeps the rate of the source, or the nearest of these when it lies outside. Opus
+    /// ignores it and always uses 48,000. The result says what it is.
+    /// </summary>
     public int? SampleRate { get; init; } = 16_000;
 
     /// <summary>1 for mono, 2 for stereo. Extra channels are mixed together.</summary>
@@ -74,7 +77,7 @@ public sealed record RecordingRequest
 
     /// <summary>
     /// Whether to cut off the silence before the first sound and after the last one, except for a quarter of a second. Off by default.
-    /// What is silence follows from the recording itself, and in a noisy place nothing is cut. It needs memory for the sound twice.
+    /// What is silence follows from the recording itself, and in a noisy place nothing is cut. The recording is decoded twice.
     /// </summary>
     public bool TrimSilence { get; init; }
 

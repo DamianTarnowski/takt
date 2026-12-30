@@ -62,6 +62,6 @@ public readonly record struct RecordingInfo(RecordingFormat Format, RecordingCod
         return true;
     }
 
-    /// <summary>Recognises the format by its first bytes only.</summary>
+    /// <summary>Recognises the format by its first bytes; 8 KB are enough, unless a tag with a picture comes first.</summary>
     public static RecordingFormat? DetectFormat(ReadOnlySpan<byte> data) => Track.Detect(data);
 }

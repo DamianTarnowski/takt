@@ -7,83 +7,153 @@ namespace Takt;
 internal static class Engine
 {
     private const int Block = 4096;
-    private const int LargestFile = 2_000_000_000; // an array ends a little above this
-    private const double Tolerance = 0.1; // seconds that padding and trimming may take without the recording being called incomplete
+    private const int MostFailures = 1000; // packets the decoder may choke on before we stop trying the next one
+    private const double Tolerance = 0.1;  // seconds that padding and trimming may take without the recording being called incomplete
+
+    /// <summary>All files of one recording together. One of them could not be much larger, because an array ends a little above this.</summary>
+    public const int MostBytes = 2_000_000_000;
 
     public static RecordingResult Process(ReadOnlyMemory<byte> data, Track track, RecordingRequest request, RecordingLimits limits, TimeSpan? longestPart, CancellationToken ct)
     {
-        IAudioDecoder decoder;
-        try
+        long from = 0, to = long.MaxValue;
+        if (request.TrimSilence)
         {
-            decoder = Codecs.Open(data, track);
+            // Twice through the recording, because what counts as silence is known only at its end, and the sound itself would take much memory.
+            using var first = Sound.Open(data, track, request.Channels, limits, 0, long.MaxValue, out var no);
+            if (first is null) return no!;
+            var silence = new Silence(first.Rate, request.Channels);
+            for (var sound = first.Read(ct); !sound.IsEmpty; sound = first.Read(ct)) silence.Add(sound);
+            if (first.Refusal(track, limits) is { } refusal) return refusal;
+            (from, to) = silence.Around(first.Played);
         }
-        catch (Exception e) when (IsBadFile(e))
+        using (var source = Sound.Open(data, track, request.Channels, limits, from, to, out var no))
         {
-            return Refuse(e, track);
+            if (source is null) return no!;
+            var rate = request.Output == RecordingOutput.Opus ? 48_000 : Math.Clamp(request.SampleRate ?? source.Rate, 8_000, 192_000);
+            var expected = to == long.MaxValue ? track.Info.Duration.TotalSeconds : (to - from) / (double)source.Rate;
+            var start = TimeSpan.FromSeconds(from / (double)source.Rate);
+            using var output = new PartWriter(request, rate, expected, longestPart?.TotalSeconds, Math.Max(16 << 20, 64L * data.Length), start);
+            var resampler = source.Rate == rate ? null : new Resampler(source.Rate, rate, request.Channels);
+            for (var sound = source.Read(ct); !sound.IsEmpty; sound = source.Read(ct))
+            {
+                output.Write(resampler is null ? sound : resampler.Process(sound));
+                if (output.Length > MostBytes) return new RecordingResult.Rejected(RecordingRejection.TooLong, $"As {request.Output} the recording does not fit in memory.");
+            }
+            if (!request.TrimSilence && source.Refusal(track, limits) is { } refusal) return refusal;
+            if (resampler is not null)
+                for (var rest = resampler.Flush(); !rest.IsEmpty; rest = resampler.Flush()) output.Write(rest);
+            var parts = output.Finish();
+            return longestPart is null
+                ? new RecordingResult.Done(parts[0].Bytes, request.Output, parts[0].Duration, track.Complete, parts[0].LoudestDb, track.Info) { SampleRate = rate, Start = start }
+                : new RecordingResult.Split(parts, request.Output, output.Duration, track.Complete, track.Info) { SampleRate = rate };
         }
-        using (decoder)
+    }
+
+    /// <summary>The decoded sound with the wanted number of channels, without what the file or we ask to leave out.</summary>
+    private sealed class Sound : IDisposable
+    {
+        private readonly IAudioDecoder _decoder;
+        private readonly Track _track;
+        private readonly int _channels;
+        private readonly long _most, _from, _to;
+        private readonly float[] _sound, _mixed;
+        private long _read;
+        private int _part, _failures;
+        private bool _tooLong;
+        private Exception? _broken;
+
+        private Sound(IAudioDecoder decoder, Track track, int channels, RecordingLimits limits, long from, long to)
         {
-            var from = decoder.Format.SampleRate;
-            var to = request.Output == RecordingOutput.Opus ? 48_000 : request.SampleRate ?? from;
-            if (to is < 8_000 or > 192_000) to = Math.Clamp(to, 8_000, 192_000);
-            var room = Math.Max(16 << 20, 64L * data.Length);
-            var direct = request.TrimSilence ? request with { Output = RecordingOutput.Pcm } : request;
-            using var output = new PartWriter(direct, to, track.Info.Duration.TotalSeconds, request.TrimSilence ? null : longestPart?.TotalSeconds, room);
-            var resampler = from == to ? null : new Resampler(from, to, request.Channels);
-            var most = (long)((limits.MaxDuration.TotalSeconds + Tolerance) * from);
-            var sound = new float[Block * decoder.Format.Channels];
-            var mixed = new float[Block * request.Channels];
-            long frames = 0;
-            Exception? broken = null;
-            while (true)
+            (_decoder, _track, _channels, _from, _to, Rate) = (decoder, track, channels, from, to, decoder.Format.SampleRate);
+            _most = (long)((limits.MaxDuration.TotalSeconds + Tolerance) * Rate);
+            (_sound, _mixed) = (new float[Block * decoder.Format.Channels], new float[Block * channels]);
+        }
+
+        public int Rate { get; }
+
+        /// <summary>Frames that the file wants to be played, found so far.</summary>
+        public long Played { get; private set; }
+
+        public static Sound? Open(ReadOnlyMemory<byte> data, Track track, int channels, RecordingLimits limits, long from, long to, out RecordingResult? no)
+        {
+            no = null;
+            try
+            {
+                return new(Codecs.Open(data, track), track, channels, limits, from, to);
+            }
+            catch (Exception e) when (IsBadFile(e))
+            {
+                no = Refuse(e, track);
+                return null;
+            }
+        }
+
+        /// <summary>The next stretch, valid until the next call. Empty at the end.</summary>
+        public ReadOnlySpan<float> Read(CancellationToken ct)
+        {
+            while (Played < _to)
             {
                 ct.ThrowIfCancellationRequested();
                 int read;
                 try
                 {
-                    read = decoder.Read(sound);
+                    read = _decoder.Read(_sound);
                 }
                 catch (Exception e) when (IsBadFile(e))
                 {
-                    broken = e;
-                    break;
+                    // A broken packet takes only itself. Where the decoder reads the file alone, we cannot know what it would do next.
+                    _broken = e;
+                    if (_track.Packets.Count == 0 || ++_failures > MostFailures) return default;
+                    continue;
                 }
-                if (read <= 0) break;
-                frames += read;
-                if (frames > most) return Recording.TooLong(limits);
-                if (output.Length > LargestFile) return new RecordingResult.Rejected(RecordingRejection.TooLong, $"The recording does not fit in one {request.Output} file in memory.");
-                Tame(sound.AsSpan(0, read * decoder.Format.Channels));
-                Mix(sound.AsSpan(0, read * decoder.Format.Channels), decoder.Format.Channels, mixed, request.Channels);
-                var input = mixed.AsSpan(0, read * request.Channels);
-                output.Write(resampler is null ? input : resampler.Process(input));
+                if (read <= 0) return default;
+                if (_read + read > _most) { _tooLong = true; return default; }
+                var sound = _sound.AsSpan(0, read * _decoder.Format.Channels);
+                Tame(sound);
+                Mix(sound, _decoder.Format.Channels, _mixed, _channels);
+                var frames = Choose(read);
+                if (frames.Length > 0) return frames;
             }
-            if (frames == 0) return broken is null ? new RecordingResult.Rejected(RecordingRejection.Damaged, $"The {track.Format} file is damaged: there is no sound in it.") : Refuse(broken, track);
-            if (resampler is not null)
-                for (var rest = resampler.Flush(); !rest.IsEmpty; rest = resampler.Flush()) output.Write(rest);
-            if (broken is not null || frames / (double)from < track.Info.Duration.TotalSeconds - Tolerance) track.Complete = false;
-            if (!track.Complete && !limits.AcceptIncomplete) return Recording.Incomplete(track);
-            var parts = output.Finish();
-            var (duration, begin) = (output.Duration, TimeSpan.Zero);
-            if (request.TrimSilence)
-            {
-                var pcm = parts[0].Bytes;
-                var (start, end) = Silence.Around(pcm, request.Channels, to);
-                begin = TimeSpan.FromSeconds(start / (double)to);
-                using var trimmed = new PartWriter(request, to, (end - start) / (double)to, longestPart?.TotalSeconds, room, begin);
-                for (var at = start; at < end; at += Block)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var now = mixed.AsSpan(0, Math.Min(Block, end - at) * request.Channels);
-                    for (var i = 0; i < now.Length; i++) now[i] = BinaryPrimitives.ReadInt16LittleEndian(pcm.AsSpan((at * request.Channels + i) * 2)) / 32768f;
-                    trimmed.Write(now);
-                }
-                parts = trimmed.Finish();
-                duration = trimmed.Duration;
-            }
-            return longestPart is null
-                ? new RecordingResult.Done(parts[0].Bytes, request.Output, duration, track.Complete, parts[0].LoudestDb, track.Info) { Start = begin }
-                : new RecordingResult.Split(parts, request.Output, duration, track.Complete, track.Info);
+            return default;
         }
+
+        /// <summary>What to answer when all has been read and it will not do. Notes on the track whether something is missing.</summary>
+        public RecordingResult.Rejected? Refusal(Track track, RecordingLimits limits)
+        {
+            if (_tooLong) return Recording.TooLong(limits);
+            if (Played == 0) return _broken is null ? new(RecordingRejection.Damaged, $"The {track.Format} file is damaged: there is no sound in it.") : Refuse(_broken, track);
+            if (_broken is not null || Played / (double)Rate < track.Info.Duration.TotalSeconds - Tolerance) track.Complete = false;
+            return track.Complete || limits.AcceptIncomplete ? null : Recording.Incomplete(track);
+        }
+
+        /// <summary>Moves what should be played to the front of the block.</summary>
+        private ReadOnlySpan<float> Choose(int read)
+        {
+            var kept = 0;
+            for (var at = 0; at < read;)
+            {
+                long begin = 0, end = long.MaxValue;
+                if (_track.Parts.Count > 0)
+                {
+                    if (_part == _track.Parts.Count) break;
+                    (begin, end) = ((long)Math.Round(_track.Parts[_part].From * Rate), (long)Math.Round(_track.Parts[_part].To * Rate));
+                }
+                var first = (int)Math.Clamp(begin - _read, at, read);
+                var last = (int)Math.Clamp(end - _read, first, read);
+                // The same for the part that is left when the silence is cut off, counted in what is played.
+                var skip = (int)Math.Clamp(_from - Played, 0, last - first);
+                var most = (int)Math.Clamp(_to - Played, skip, last - first);
+                _mixed.AsSpan((first + skip) * _channels, (most - skip) * _channels).CopyTo(_mixed.AsSpan(kept * _channels));
+                kept += most - skip;
+                Played += last - first;
+                at = last;
+                if (last < read) _part++;
+            }
+            _read += read;
+            return _mixed.AsSpan(0, kept * _channels);
+        }
+
+        public void Dispose() => _decoder.Dispose();
     }
 
     /// <summary>
@@ -117,32 +187,28 @@ internal static class Engine
     }
 }
 
-/// <summary>The loudest tenth of a second.</summary>
+/// <summary>The loudest tenth of a second, wherever it begins, to a hundredth of a second.</summary>
 internal sealed class Level(int rate, int channels)
 {
-    private readonly int _window = rate / 10 * channels;
+    private readonly int _step = rate / 100 * channels;
+    private readonly double[] _last = new double[10]; // sums of the last ten steps
     private double _sum, _loudest;
     private int _count;
-    private bool _full;
+    private long _steps;
 
     public void Add(ReadOnlySpan<float> samples)
     {
         foreach (var sample in samples)
         {
             if (float.IsFinite(sample)) _sum += sample * (double)sample;
-            if (++_count < _window) continue;
-            (_loudest, _sum, _count, _full) = (Math.Max(_loudest, _sum / _window), 0, 0, true);
+            if (++_count < _step) continue;
+            _last[_steps++ % _last.Length] = _sum;
+            (_sum, _count) = (0, 0);
+            if (_steps >= _last.Length) _loudest = Math.Max(_loudest, _last.Sum() / (_last.Length * _step));
         }
     }
 
-    public double Decibels
-    {
-        get
-        {
-            var power = _full || _count == 0 ? _loudest : _sum / _count; // shorter than one window
-            return Of(power);
-        }
-    }
+    public double Decibels => Of(_steps >= _last.Length || _steps * _step + _count == 0 ? _loudest : (_last.Sum() + _sum) / (_steps * _step + _count));
 
     public static double Of(double power) => power <= 1e-12 ? -120 : Math.Round(Math.Min(0, 10 * Math.Log10(power)), 1);
 }

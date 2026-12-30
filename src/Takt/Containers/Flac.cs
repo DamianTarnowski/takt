@@ -2,9 +2,14 @@ using System.Buffers.Binary;
 
 namespace Takt.Containers;
 
-/// <summary>Native FLAC (RFC 9639). A silent block of a dozen bytes can hold over a second, so the blocks are counted, not believed.</summary>
+/// <summary>
+/// Native FLAC (RFC 9639). A block does not say how many bytes it has, so it ends where another one begins and the checksum of 16 bits is
+/// right. A block whose checksum is wrong is left out.
+/// </summary>
 internal static class Flac
 {
+    private static readonly ushort[] Checksums = MakeChecksums();
+
     public readonly record struct StreamInfo(int Rate, int Channels, int Bits, long Total);
 
     /// <summary>Reads a STREAMINFO block with its four bytes of block header.</summary>
@@ -17,39 +22,78 @@ internal static class Flac
         return info.Rate >= Wav.LowestRate;
     }
 
+    /// <summary>A block that begins somewhere, and the checksum of what came since.</summary>
+    private struct Block
+    {
+        public int Start, Size;    // where it lies and how many frames it holds
+        public long Number, Next;  // its own number and the one that should follow
+        public ushort Sum;         // zero after the last byte of a whole block, because that is how the checksum works
+    }
+
     public static void Read(ReadOnlySpan<byte> data, Track track)
     {
         track.Codec = RecordingCodec.Flac;
-        if (!ReadStreamInfo(data[4..], out var info)) { track.Damaged("the stream header makes no sense"); return; }
+        var at = (int)Mp3.TagsEnd(data) + 4;
+        if (!ReadStreamInfo(data[at..], out var info)) { track.Damaged("the stream header makes no sense"); return; }
         (track.SampleRate, track.Channels) = (info.Rate, info.Channels);
-        var at = 4;
+        track.Setup = MakeHeader(data.Slice(at + 4, 34));
         for (var last = false; !last;)
         {
             if (at + 4 > data.Length) { track.Damaged("the headers are cut"); return; }
             last = (data[at] & 0x80) != 0;
             at += 4 + (data[at + 1] << 16 | data[at + 2] << 8 | data[at + 3]);
         }
+        var end = data.Length;
+        if (end - at >= 128 && data[^128..].StartsWith("TAG"u8)) end -= 128;
         long frames = 0, expected = -1;
-        var (fixedSize, mode) = (0, false);
-        while (at + 6 <= data.Length)
+        // The block that must be there, and another beginning seen since. When the first turns out to be broken, the second takes its place.
+        Block block = default, doubt = default;
+        var (open, doubted) = (false, false);
+        for (; at <= end; at++)
         {
-            var next = data[at..].IndexOf((byte)0xFF);
-            if (next < 0) break;
-            at += next;
-            if (!ReadBlock(data[at..], info, out var number, out var size, out var variable)) { at++; continue; }
-            // Compressed sound can look like a header. A real one carries the number that comes next
-            // and, after the first one, the same way of numbering and no more samples than the others of a fixed size.
-            if (expected >= 0 && (variable != mode || (!variable && size > fixedSize))) { at++; continue; }
-            var due = variable ? frames : expected < 0 ? 0 : expected;
-            if (number < due || number > due + (variable ? 1 << 24 : 1000)) { at++; continue; }
-            if (number != due) track.Complete = false;
-            if (expected < 0) (fixedSize, mode) = (size, variable);
-            expected = number + 1;
-            frames += size;
-            if (!track.Add(size / (double)info.Rate)) return;
-            at += 6;
+            if (at == end || (data[at] == 0xFF && ReadBlock(data[at..end], info, out _, out _, out _)))
+            {
+                var whole = open && block.Sum == 0;
+                if (whole || (doubted && doubt.Sum == 0))
+                {
+                    var found = whole ? block : doubt;
+                    if (!whole || (found.Number != expected && expected >= 0) || (expected < 0 && found.Number != 0)) track.Complete = false;
+                    expected = found.Next;
+                    frames += found.Size;
+                    if (!track.Add(found.Size / (double)info.Rate, new(found.Start, at - found.Start, found.Size))) return;
+                    (open, doubted) = (false, false);
+                }
+                if (at == end) break;
+                ReadBlock(data[at..end], info, out var number, out var size, out var variable);
+                var begun = new Block { Start = at, Size = size, Number = number, Next = number + (variable ? size : 1) };
+                if (open) (doubt, doubted) = (begun, true);
+                else (block, open) = (begun, true);
+            }
+            if (open) block.Sum = (ushort)(block.Sum << 8 ^ Checksums[block.Sum >> 8 ^ data[at]]);
+            if (doubted) doubt.Sum = (ushort)(doubt.Sum << 8 ^ Checksums[doubt.Sum >> 8 ^ data[at]]);
         }
-        if (info.Total > 0 && frames < info.Total) track.Complete = false;
+        if (open || (info.Total > 0 && frames < info.Total)) track.Complete = false;
+    }
+
+    /// <summary>The first packet of a FLAC stream in Ogg (RFC 9639, section 10.1), with the total length unknown, because we count it ourselves.</summary>
+    private static byte[] MakeHeader(ReadOnlySpan<byte> info)
+    {
+        byte[] header = [0x7F, .. "FLAC"u8, 1, 0, 0, 0, .. "fLaC"u8, 0x80, 0, 0, 34, .. info];
+        header[17 + 13] &= 0xF0;
+        header.AsSpan(17 + 14, 4).Clear();
+        return header;
+    }
+
+    private static ushort[] MakeChecksums()
+    {
+        var table = new ushort[256];
+        for (var i = 0; i < 256; i++)
+        {
+            var value = i << 8;
+            for (var bit = 0; bit < 8; bit++) value = (value & 0x8000) != 0 ? value << 1 ^ 0x8005 : value << 1;
+            table[i] = (ushort)value;
+        }
+        return table;
     }
 
     private static bool ReadBlock(ReadOnlySpan<byte> data, StreamInfo info, out long number, out int size, out bool variable)
