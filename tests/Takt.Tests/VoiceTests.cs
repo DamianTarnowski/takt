@@ -132,14 +132,14 @@ public sealed class VoiceTests
     }
 
     [Fact]
-    public void Live_sound_waits_less_than_three_milliseconds_and_allocates_nothing()
+    public void Live_sound_waits_forty_samples_of_the_lower_rate_and_allocates_nothing()
     {
-        foreach (var (from, to) in ((int, int)[])[(48_000, 16_000), (48_000, 24_000), (24_000, 48_000), (16_000, 48_000)])
+        foreach (var (from, to) in ((int, int)[])[(48_000, 16_000), (48_000, 24_000), (24_000, 48_000), (16_000, 48_000), (48_000, 8_000), (8_000, 24_000)])
         {
             var resampler = new PcmResampler(from, to);
             var piece = new byte[from / 50 * 2]; // 20 ms
             var given = resampler.Process(piece).Length / 2;
-            Assert.InRange(0.020 - given / (double)to, 0, 0.003);
+            Assert.Equal(40.0 / Math.Min(from, to), 0.020 - given / (double)to, 1.1 / Math.Min(from, to));
             for (var i = 0; i < 5; i++) resampler.Process(piece);
             var before = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 100; i++) resampler.Process(piece);

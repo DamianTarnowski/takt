@@ -8,8 +8,8 @@ namespace Takt;
 /// of one conversation and is not safe to use from several threads at once.
 /// </summary>
 /// <remarks>
-/// The sound comes out about 2.5 ms later than it went in, because the filter has to look a little ahead. From 32,000 samples a second up
-/// it is less. After the first pieces nothing is allocated, unless a piece is longer than all before it.
+/// The sound comes out a little later than it went in, because the filter has to look 40 samples of the lower rate ahead: 5 ms at 8 kHz,
+/// 2.5 ms at 16 kHz, 1.7 ms at 24 kHz. After the first pieces nothing is allocated, unless a piece is longer than all before it.
 /// </remarks>
 public sealed class PcmResampler
 {

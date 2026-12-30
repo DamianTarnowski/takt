@@ -63,7 +63,7 @@ var result = Recording.Process(bytes, new() { TrimSilence = true, Output = Recor
 
 What counts as silence follows from the recording itself, because people are recorded at levels that differ by 30 dB. In a noisy place nothing is cut. `RecordingOutput.Pcm` gives samples without a header, for realtime APIs and models in the same process.
 
-Live sound does not come as a file but in pieces of 20 to 100 ms. `PcmResampler` changes their rate on the way to a speech model and back. It adds about 2.5 ms, allocates nothing after the first pieces and does not mind a piece that ends in the middle of a sample:
+Live sound does not come as a file but in pieces of 20 to 100 ms. `PcmResampler` changes their rate on the way to a speech model and back. It adds 2.5 ms when the lower of the two rates is 16 kHz and 1.7 ms when it is 24 kHz, allocates nothing after the first pieces and does not mind a piece that ends in the middle of a sample:
 
 ```csharp
 var toModel = new PcmResampler(48_000, 24_000);      // one for each direction of each conversation
