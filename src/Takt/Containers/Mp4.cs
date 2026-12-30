@@ -100,9 +100,10 @@ internal static class Mp4
             var cut = all - end;
             if (!IsCertain(state))
             {
-                if (Math.Max(cut, state.Timed - end) > Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100))) { track.Unsupported(Uncertain); return; }
-                // The clock of a phone may run a little slower than its microphone. Then nothing was cut off.
-                if (state.Timed < all && state.Timed > all * 0.99) cut = state.Timed - end;
+                var little = Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100));
+                if (Math.Max(cut, state.Timed - end) > little) { track.Unsupported(Uncertain); return; }
+                // The clock of a phone may run a little slower than its microphone, and where files were joined a packet may count for less.
+                if (state.Timed < all && state.Timed > all - little) cut = state.Timed - end;
             }
             if (cut > 0)
             {
