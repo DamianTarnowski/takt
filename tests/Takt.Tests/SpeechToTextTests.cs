@@ -292,6 +292,44 @@ public sealed class SpeechToTextTests
     }
 
     [Fact]
+    public async Task Times_of_different_pieces_do_not_end_before_they_begin()
+    {
+        var client = new Scripted((_, _) => Speak()).AsBuilder().UseTakt().Build();
+        var whole = (await client.GetStreamingTextAsync(new MemoryStream(Say("0123"))).ToListAsync()).ToSpeechToTextResponse();
+        var part = Assert.Single(whole.GetTaktReport()!.Parts);
+        Assert.Equal((part.Start, part.Start + part.Duration), (whole.StartTime, whole.EndTime));
+
+        static async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak()
+        {
+            await Task.CompletedTask;
+            yield return new("one") { EndTime = TimeSpan.FromSeconds(1) };
+            yield return new(" two") { StartTime = TimeSpan.FromSeconds(2) };
+        }
+    }
+
+    [Fact]
+    public async Task A_part_without_words_does_not_move_the_beginning_of_the_text()
+    {
+        var client = new Scripted((call, _) => Speak(call)).AsBuilder().UseTakt(InShortParts with { MaxConcurrency = 1 }).Build();
+        var whole = (await client.GetStreamingTextAsync(new MemoryStream(Say("01234567"))).ToListAsync()).ToSpeechToTextResponse();
+        var parts = whole.GetTaktReport()!.Parts;
+        Assert.Equal(2, parts.Count);
+        Assert.Equal((parts[1].Start + TimeSpan.FromSeconds(1), parts[1].Start + TimeSpan.FromSeconds(2)), (whole.StartTime, whole.EndTime));
+
+        static async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak(int call)
+        {
+            await Task.CompletedTask;
+            if (call == 1)
+            {
+                yield return new("a") { StartTime = TimeSpan.FromSeconds(1), EndTime = TimeSpan.FromSeconds(2) };
+                yield break;
+            }
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionOpen, StartTime = TimeSpan.Zero };
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, EndTime = TimeSpan.FromSeconds(5) };
+        }
+    }
+
+    [Fact]
     public async Task What_comes_with_the_end_of_a_session_without_text_is_kept()
     {
         var client = new Scripted((_, _) => Speak()).AsBuilder().UseTakt().Build();
@@ -299,6 +337,8 @@ public sealed class SpeechToTextTests
         Assert.Equal(("a", "small", "answer"), (whole.Text, whole.ModelId, whole.ResponseId));
         Assert.Equal((TimeSpan.FromSeconds(0.1), TimeSpan.FromSeconds(1.7)), (whole.StartTime, whole.EndTime));
         Assert.Equal(0.01m, whole.AdditionalProperties!["cost"]);
+        var raw = Assert.IsAssignableFrom<IReadOnlyList<SpeechToTextResponseUpdate>>(whole.GetTaktReport()!.Parts[0].Response!.RawRepresentation);
+        Assert.Equal(3, raw.Count);
 
         static async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak()
         {

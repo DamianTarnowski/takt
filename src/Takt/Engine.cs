@@ -229,44 +229,53 @@ internal sealed class Level(int rate, int channels)
 /// </summary>
 internal sealed class Variation(int rate, int channels)
 {
-    private readonly int _step = (rate + 99) / 100;
-    private readonly (Filter Low, Filter High)[] _filters = [.. Enumerable.Range(0, channels).Select(_ => (new Filter(rate, 300, high: true), new Filter(rate, Math.Min(3400, rate * 0.45), high: false)))];
-    private readonly float[] _last = new float[10]; // the last ten steps, which are hundredths of a second
-    private readonly List<float> _tenths = [];
-    private double _sum;
-    private float _loudest;
-    private int _count, _steps;
+    // Every channel by itself: two that move against each other would add up to silence, and a hum in one would drown the voice in the other.
+    private readonly Ear[] _ears = [.. Enumerable.Range(0, channels).Select(_ => new Ear(rate))];
 
     public void Add(ReadOnlySpan<float> samples)
     {
-        Span<float> sorted = stackalloc float[10];
-        for (var i = 0; i < samples.Length; i += channels)
+        for (var c = 0; c < channels; c++)
+            for (var i = c; i < samples.Length; i += channels) _ears[c].Add(samples[i]);
+    }
+
+    /// <summary>Of the channel that changes most. Null below one second, because a short word may fill all of it.</summary>
+    public double? Decibels => _ears.Max(e => e.Decibels);
+
+    private sealed class Ear(int rate)
+    {
+        private readonly Filter _low = new(rate, 300, high: true), _high = new(rate, Math.Min(3400, rate * 0.45), high: false);
+        private readonly float[] _last = new float[10]; // the last ten steps, which are hundredths of a second
+        private readonly List<float> _tenths = [];
+        private double _sum;
+        private float _loudest;
+        private long _heard, _stepEnds = (rate + 99) / 100;
+        private int _count, _steps;
+
+        public void Add(float sample)
         {
-            // Every channel by itself: two that move against each other would add up to silence.
-            for (var c = 0; c < channels; c++)
-            {
-                var heard = _filters[c].High.Next(_filters[c].Low.Next(float.IsFinite(samples[i + c]) ? samples[i + c] : 0));
-                _sum += heard * heard;
-            }
-            if (++_count < _step) continue;
-            _last[_steps++ % _last.Length] = (float)(_sum / (_step * channels));
+            var heard = _high.Next(_low.Next(float.IsFinite(sample) ? sample : 0));
+            _sum += heard * heard;
+            _count++;
+            if (++_heard < _stepEnds) return;
+            _last[_steps++ % _last.Length] = (float)(_sum / _count);
             (_sum, _count) = (0, 0);
+            _stepEnds = ((_steps + 1L) * rate + 99) / 100; // a hundred of them are a second also where one is not a whole number of samples
             // The fifth loudest of the last ten steps, wherever a word begins: it lasts longer than a click, which is in four of them at most.
+            Span<float> sorted = stackalloc float[10];
             _last.CopyTo(sorted);
             sorted.Sort();
             _loudest = Math.Max(_loudest, sorted[^5]);
             if (_steps % _last.Length == 0) _tenths.Add(_last.Average());
         }
-    }
 
-    /// <summary>Null below one second, because a short word may fill all of it.</summary>
-    public double? Decibels
-    {
-        get
+        public double? Decibels
         {
-            if (_tenths.Count < 10) return null;
-            _tenths.Sort();
-            return Math.Round(Math.Max(0, Level.Of(_loudest) - Level.Of(_tenths[_tenths.Count / 10])), 1);
+            get
+            {
+                if (_tenths.Count < 10) return null;
+                _tenths.Sort();
+                return Math.Round(Math.Max(0, Level.Of(_loudest) - Level.Of(_tenths[_tenths.Count / 10])), 1);
+            }
         }
     }
 

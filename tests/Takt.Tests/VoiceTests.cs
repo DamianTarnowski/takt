@@ -183,10 +183,24 @@ public sealed class VoiceTests
     }
 
     [Fact]
+    public void A_hum_in_one_channel_does_not_drown_the_voice_in_the_other()
+    {
+        var file = new byte[44 + 3 * Rate * 4];
+        Samples.WavHeader(file, Rate, 2);
+        for (var i = 0; i < 3 * Rate; i++)
+        {
+            var tone = Math.Sin(2 * Math.PI * 500 * i / Rate);
+            BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + i * 4), (short)(i >= Rate && i < 1.6 * Rate ? 9_500 * tone : 0));
+            BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(46 + i * 4), (short)(12_000 * tone));
+        }
+        Assert.True(RecordingTests.Done(file, new() { Channels = 2 }).MayHoldSpeech);
+    }
+
+    [Fact]
     public void Variation_needs_a_whole_second_at_any_rate()
     {
         foreach (var rate in (int[])[8_000, 11_025, 16_000, 22_050, 44_100, 48_000])
-            foreach (var (frames, known) in ((int, bool)[])[(rate - 1, false), (rate + rate / 100, true)])
+            foreach (var (frames, known) in ((int, bool)[])[(rate - 1, false), (rate, true)])
             {
                 var file = new byte[44 + frames * 2];
                 Samples.WavHeader(file, rate);

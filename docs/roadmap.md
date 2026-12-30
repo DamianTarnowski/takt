@@ -16,8 +16,19 @@ We do not plan our own Opus, AAC or MP3 decoder: OneAudio is managed code alread
 
 1. First real application, with FFmpeg beside it for the formats Takt does not know. The code is written; what real phones send it is still to be seen.
 2. First package on NuGet.
-3. Dropping silence from the middle of a recording. It goes in only if transcription gets better, or stays as good at a lower cost, measured by the share of wrong words.
-4. More of what phones record: AMR and ALAC, if somebody needs them.
+3. More of what phones record: AMR and ALAC, if somebody needs them.
+
+**Silence in the middle stays.** Three sentences of FLEURS with pauses of 5 and 10 s between them and 5 s at the end, 30 recordings with five backgrounds, 1460 words, Whisper, one run each:
+
+| | Wrong words | Of them made up |
+|---|---|---|
+| As it is | 9.5% | 66 |
+| Ends cut, which is `TrimSilence` | 8.4% | 51 |
+| Ends cut and every pause over 2 s shortened to 1 s | 7.6% | 42 |
+
+The last two differ by one sentence that Whisper wrote twice, so nothing is proved. Shortening saved 40% of the sound where the pauses were quiet, 6% in an office and nothing in a cafeteria. For that every time in the answer would have to be counted back to the recording, and how often recordings have such pauses we have not measured. `Split` already leaves out parts without speech.
+
+**The end of an utterance in live sound** we leave to others: [WebRtcVad.NET](https://www.nuget.org/packages/WebRtcVad.NET) is a managed port of the detector that browsers use. We have not measured it.
 
 Splitting long recordings at pauses met the same condition and is in.
 

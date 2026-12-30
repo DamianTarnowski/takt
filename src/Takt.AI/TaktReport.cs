@@ -20,7 +20,7 @@ public sealed record TaktReport(RecordingInfo Source, bool Complete, IReadOnlyLi
 /// <param name="Duration">How long it plays.</param>
 /// <param name="Silent">True when it was not sent, because it is silence or a noise that never changes, such as a fan.</param>
 /// <param name="Response">
-/// What the service answered, with times counted from the beginning of this part, and with all it says about it, such as the price. Null for
-/// silent parts.
+/// What the service answered, with times counted from the beginning of this part, and with all it says about it, such as the price. After
+/// streaming its <see cref="SpeechToTextResponse.RawRepresentation"/> is the list of updates. Null for silent parts.
 /// </param>
 public sealed record TaktPart(TimeSpan Start, TimeSpan Duration, bool Silent, SpeechToTextResponse? Response = null);

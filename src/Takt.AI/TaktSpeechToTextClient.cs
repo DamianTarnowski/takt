@@ -99,7 +99,8 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                 var (at, updates, _) = ahead.Peek();
                 var part = work.Parts[at];
                 List<SpeechToTextResponseUpdate> said = [];
-                bool words = false, begun = false, ended = false;
+                var words = false;
+                TimeSpan? begin = null, end = null;
                 seam.NextPart();
                 await foreach (var update in updates.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
@@ -114,15 +115,20 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                         if (seam.Before(content) is { } space) contents.Add(space);
                         contents.Add(content);
                     }
-                    words |= update.Text.Length > 0;
-                    begun |= update.StartTime is not null;
-                    ended |= update.EndTime is not null;
+                    var first = !words && update.Text.Length > 0;
+                    words |= first;
+                    TimeSpan? from = update.StartTime is { } s ? Place(part, s) : null, to = update.EndTime is { } e ? Place(part, e) : null;
+                    begin ??= from;
+                    if (first) from = begin;
+                    // What comes before the first word may be all there is, and a part without words has no say in where the text begins or ends.
+                    if (!words) (from, to) = (null, null);
+                    end = to ?? end;
                     yield return new()
                     {
                         Kind = session ? SpeechToTextResponseUpdateKind.TextUpdated : update.Kind,
                         Contents = contents,
-                        StartTime = update.StartTime is { } from ? Place(part, from) : null,
-                        EndTime = update.EndTime is { } to ? Place(part, to) : null,
+                        StartTime = from,
+                        EndTime = to,
                         // Whoever joins the updates takes the last name for the model of the whole.
                         ModelId = work.ToSend.Count == 1 ? update.ModelId : null,
                         ResponseId = work.ToSend.Count == 1 ? update.ResponseId : null,
@@ -130,9 +136,11 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                         AdditionalProperties = work.ToSend.Count == 1 ? update.AdditionalProperties : null,
                     };
                 }
-                if (words && !(begun && ended))
-                    yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = begun ? null : part.Start, EndTime = ended ? null : part.Start + part.Duration };
-                work.Parts[at] = part with { Response = said.ToSpeechToTextResponse() };
+                if (words && !(begin <= end)) // one is missing, or they belong to different pieces of the text
+                    yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = begin is null || begin > end ? part.Start : null, EndTime = end is null || begin > end ? part.Start + part.Duration : null };
+                var response = said.ToSpeechToTextResponse();
+                response.RawRepresentation = said; // joining the updates drops what the service itself said in each
+                work.Parts[at] = part with { Response = response };
                 ahead.Dequeue();
             }
             yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, ModelId = work.Model, AdditionalProperties = new() { [TaktExtensions.Key] = work.Report() } };
