@@ -26,7 +26,7 @@ internal static class OpusPacket
     public static bool ReadHead(ReadOnlySpan<byte> head, out int channels, out int preSkip)
     {
         (channels, preSkip) = (0, 0);
-        if (head.Length < 19 || !head.StartsWith("OpusHead"u8) || head[8] >> 4 != 0 || head[9] == 0) return false;
+        if (head.Length < 19 || !head.StartsWith("OpusHead"u8) || head[8] >> 4 != 0 || head[9] == 0 || (head[18] == 0 && head[9] > 2)) return false;
         // With an unusual arrangement of channels a packet holds many streams, each of which costs as much to decode as a whole recording.
         if (head[18] != 0 && (head.Length < 21 || head[19] is 0 or > 8 || head[9] > 8)) return false;
         (channels, preSkip) = (head[9], head[10] | head[11] << 8);

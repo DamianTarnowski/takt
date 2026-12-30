@@ -83,6 +83,7 @@ public sealed class VoiceTests
         for (var i = 0; i < 160; i++) Put(Rate / 2 + i, i % 2 == 0 ? 30_000 : -30_000);
         for (var i = 0; i < Rate / 2; i++) Put(Rate + i, (int)(64 * Math.Sin(i * 0.2)));
         for (var i = 0; i < Rate; i++) Put(2 * Rate + i, (int)(2048 * Math.Sin(i * 0.2)));
+        for (var i = 0; i < 480; i++) Put(5 * Rate / 2 + 80 + i, i % 2 == 0 ? 30_000 : -30_000); // and a click of 30 ms, which lies in four steps of 10
         Assert.Equal(0.75, RecordingTests.Done(file, new() { TrimSilence = true }).Start.TotalSeconds, 0.021);
 
         void Put(int at, int value) => BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + at * 2), (short)value);

@@ -67,7 +67,7 @@ In the whole second recording Whisper left out one passage of 25 words, though t
 
 **Loudness does not matter to Whisper,** so Takt does not even it out. The same 60 recordings, wrong words: 6.4% as they were, 6.1% brought to one level, 7.3% made 30 dB quieter. The first two differ by 3 words of 1069.
 
-**`TrimSilence`** made these 60 recordings 8.6% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
+**`TrimSilence`** made these 60 recordings 9.9% shorter. What it cut was silence and single clicks of 10 ms. Whisper then got 6.5% of the words wrong instead of 6.4%, which again is chance.
 
 FFmpeg's own Opus decoder is the wrong judge: the same file agreed with it to 30 dB and with libopus to 80.
 

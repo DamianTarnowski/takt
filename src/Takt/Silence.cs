@@ -31,8 +31,8 @@ internal sealed class Silence(int rate, int channels)
     public (double From, double To) Around()
     {
         if (_power.Count < 60) return (0, double.MaxValue);
-        // In every tenth of a second the average, and the fourth loudest of its ten steps: a click lasts one to three of them and must not
-        // make quiet speech look like silence, while the shortest "yes" fills more.
+        // In every tenth of a second the average, and the fifth loudest of its ten steps: a click of up to 30 ms lies in four of them at most
+        // and must not make quiet speech look like silence, while the shortest "yes" fills more.
         var ordered = new double[_power.Count / 10];
         var most = 0f;
         Span<float> steps = stackalloc float[10];
@@ -41,7 +41,7 @@ internal sealed class Silence(int rate, int channels)
             CollectionsMarshal.AsSpan(_power).Slice(i * 10, 10).CopyTo(steps);
             foreach (var power in steps) ordered[i] += power / 10.0;
             steps.Sort();
-            most = Math.Max(most, steps[^4]);
+            most = Math.Max(most, steps[^5]);
         }
         Array.Sort(ordered);
         // Nearly the quietest tenth of a second: with a larger share, quiet speech would pass for the room in a recording with little silence.

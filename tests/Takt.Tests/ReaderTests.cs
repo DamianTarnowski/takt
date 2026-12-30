@@ -387,6 +387,7 @@ public sealed class ReaderTests
         Refused(TwoTracks(six, table, group: 1));                                     // to choose from, for example by language
         Same(TwoTracks(six, table, group: 1, falls: true), 142 * 1024 / 48_000.0);    // the file itself says that it is the same sound
         Same(TwoTracks(six, table, off: true), 142 * 1024 / 48_000.0);                // the first is switched off, so players play the second
+        Same(TwoTracks(six, table, preview: true), 142 * 1024 / 48_000.0);            // the first is only for the preview
         Refused(TwoTracks(table, six, off: true));
 
         byte[] Entry(string codec) => [0xD7, 0x81, 1, 0x83, 0x81, 2, 0x86, (byte)(0x80 | codec.Length), .. System.Text.Encoding.ASCII.GetBytes(codec)];
@@ -437,6 +438,29 @@ public sealed class ReaderTests
             Refused(Mp4([.. packets[..9], [], [], [], .. packets[9..]], table, edits: edits));                  // some are empty
             Refused(Mp4(packets, table, edits: edits, longer: 48));                                             // the table says that they last longer
         }
+        // The sum of the times is right, but half a second into the sound the table is a third of a second ahead of it, and later it waits.
+        byte[] uneven = Box("stts"u8, [0, 0, 0, 0, .. Big(3), .. Big(32), .. Big(2048), .. Big(64), .. Big(512), .. Big(46), .. Big(1024)]);
+        Refused(Mp4(packets, table, edits: Edits(32_768, 0, One, 16_384, 98_304, One), times: uneven));
+        Refused(Mp4(packets, table, edits: Edits(Second, 0, One), times: Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(100), .. Big(1024)]))); // and not even for all
+        // A list that is cut off or has more entries than there are.
+        Refused(Mp4(packets, table, edits: Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(1), .. Big(Second), .. Big(0)]))));
+        Refused(Mp4(packets, table, edits: Box("edts"u8, Box("elst"u8, [0, 0, 0, 0, .. Big(2), .. Big(Second), .. Big(0), .. Big(One)]))));
+        // In fragments nobody says how long the packets last, so only the start can be believed.
+        Same(Fragments(Edits(0, 0, One)), 3.029, 0.001, complete: true);
+        Refused(Fragments(Edits(1000, 0, One)));
+        static byte[] Fragments(byte[] edits)
+        {
+            var file = Samples.File("tone-fragments.mp4");
+            var (movie, track) = (file.AsSpan().IndexOf("moov"u8) - 4, file.AsSpan().IndexOf("trak"u8) - 4);
+            file = [.. file[..(track + 8)], .. edits, .. file[(track + 8)..]];
+            foreach (var box in (int[])[movie, track]) BinaryPrimitives.WriteInt32BigEndian(file.AsSpan(box), BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(box)) + edits.Length);
+            return file;
+        }
+
+        // The last packet may be as short in the table as the sound in it. It is long at 8 kHz, but nothing was cut out.
+        byte[] shorter = Box("stts"u8, [0, 0, 0, 0, .. Big(2), .. Big(packets.Count - 1), .. Big(1024), .. Big(1), .. Big(128)]);
+        Same(Mp4(packets, table, edits: Edits((packets.Count - 2) * 1024 + 128, 1024, One), times: shorter), ((packets.Count - 2) * 1024 + 128) / 48_000.0, 0.0001, complete: true);
+        Same(Mp4(packets, table, edits: Edits(3 * 1024, 1024, One, 3 * 1024, 5 * 1024, One), times: shorter), 6 * 1024 / 48_000.0, 0.0001, complete: true);
         // The same faults without anything cut out are only faults. The padding at the end is no cut.
         var all = Edits(packets.Count * 1024 - 1500, 1024, One);
         Same(Mp4([.. packets[..9], [], .. packets[9..]], table, edits: all), (packets.Count * 1024 - 1500) / 48_000.0, complete: false, tolerance: 0.03);
@@ -601,9 +625,9 @@ public sealed class ReaderTests
     }
 
     /// <summary>An MP4 with these packets in one group, or in two of which the second has the second description.</summary>
-    private static byte[] Mp4(List<byte[]> packets, byte[] description, int? turn = null, byte[]? edits = null, int longer = 0)
+    private static byte[] Mp4(List<byte[]> packets, byte[] description, int? turn = null, byte[]? edits = null, int longer = 0, byte[]? times = null)
     {
-        byte[] Whole(int place) => Movie(Box("stbl"u8, [.. description, .. Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(packets.Count), .. Big(1024 + longer)]),
+        byte[] Whole(int place) => Movie(Box("stbl"u8, [.. description, .. times ?? Box("stts"u8, [0, 0, 0, 0, .. Big(1), .. Big(packets.Count), .. Big(1024 + longer)]),
             .. Box("stsz"u8, [0, 0, 0, 0, 0, 0, 0, 0, .. Big(packets.Count), .. packets.SelectMany(p => Big(p.Length))]),
             .. turn is { } count ? Box("stsc"u8, [0, 0, 0, 0, .. Big(2), .. Big(1), .. Big(count), .. Big(1), .. Big(2), .. Big(packets.Count - count), .. Big(2)])
                 : Box("stsc"u8, [0, 0, 0, 0, .. Big(1), .. Big(1), .. Big(packets.Count), .. Big(1)]),
@@ -616,7 +640,7 @@ public sealed class ReaderTests
     /// The same packets as two tracks with these descriptions, both in one group of alternatives. The first can be switched off, or say
     /// that the second is the same sound in a simpler codec.
     /// </summary>
-    private static byte[] TwoTracks(byte[] first, byte[] second, byte group = 0, bool falls = false, bool off = false)
+    private static byte[] TwoTracks(byte[] first, byte[] second, byte group = 0, bool falls = false, bool off = false, bool preview = false)
     {
         var (one, two) = (Mp4(Packets("tone.m4a"), first), Mp4(Packets("tone.m4a"), second));
         byte[] says = falls ? Box("tref"u8, Box("fall"u8, Big(2))) : [];
@@ -625,6 +649,7 @@ public sealed class ReaderTests
             var track = Find(file, "trak"u8);
             track[8 + 8 + 35] = group;
             if (isFirst && off) track[8 + 8 + 3] = 6;
+            if (isFirst && preview) track[8 + 8 + 3] = 5;
             if (!isFirst) track[8 + 8 + 15] = 2;
             var place = track.AsSpan().IndexOf("stco"u8) + 12;
             BinaryPrimitives.WriteInt32BigEndian(track.AsSpan(place), BinaryPrimitives.ReadInt32BigEndian(track.AsSpan(place)) + more);
