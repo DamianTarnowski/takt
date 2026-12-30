@@ -478,9 +478,23 @@ public sealed class ReaderTests
         // Fragments say when they begin.
         Same(Fragments(Edits(0, 0, One)), 3.029, 0.001, complete: true);
         Same(Fragments(Edits(1000, 0, One)), 1, 0.001, complete: true);
-        var silent = Fragments(Edits(3029, 0, One)); // or do not
-        while (silent.AsSpan().IndexOf("tfdt"u8) is var at and > 0) "free"u8.CopyTo(silent.AsSpan(at));
+        var silent = Timeless(Fragments(Edits(3029, 0, One))); // or do not
         Same(silent, 3.029, 0.001, complete: true);
+        // Then only its number tells that a fragment is lost and that the last one is not what the list wants to be played.
+        Assert.True(RecordingInfo.TryRead(WithoutTheSecond(Timeless(Samples.File("tone-fragments.mp4"))), out var rest));
+        Refused(WithoutTheSecond(Timeless(Fragments(Edits((int)rest.Duration.TotalMilliseconds, 0, One)))));
+        static byte[] Timeless(byte[] file)
+        {
+            while (file.AsSpan().IndexOf("tfdt"u8) is var at and > 0) "free"u8.CopyTo(file.AsSpan(at));
+            return file;
+        }
+        static byte[] WithoutTheSecond(byte[] file)
+        {
+            var one = file.AsSpan().IndexOf("moof"u8) - 4;
+            var two = one + 8 + file.AsSpan(one + 8).IndexOf("moof"u8) - 4;
+            var three = two + 8 + file.AsSpan(two + 8).IndexOf("moof"u8) - 4;
+            return [.. file[..two], .. file[three..]];
+        }
         static byte[] Fragments(byte[] edits)
         {
             var file = Samples.File("tone-fragments.mp4");

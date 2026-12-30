@@ -24,6 +24,8 @@ internal static class Mp4
         public int Broken;
         public int Usual = 960;        // frames of the last packet
         public double Missing;         // seconds of the packets that had to be left out, about
+        public long Fragment;          // number of the last one
+        public bool Lost;              // whether a fragment is missing or broken, and nobody knows how long it was
         public double Timed;           // how far the packets go by the clock of the file, as long as it says so
         public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them, infinity when it stopped
         public long Count;             // packets named so far
@@ -59,6 +61,11 @@ internal static class Mp4
             else if (name == "moof"u8.Tag && state is not null && !cut)
             {
                 fragments = true;
+                // Fragments are numbered, so we see when some are lost.
+                var about = Find(body, "mfhd"u8.Tag);
+                var number = about.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(about[4..]) : -1L;
+                state.Lost |= number < 0 || number > state.Fragment + 1;
+                state.Fragment = number;
                 if (!ReadFragment(body, at, data, state, track)) return;
             }
             if (cut) break;
@@ -101,7 +108,7 @@ internal static class Mp4
             if (!IsCertain(state))
             {
                 var little = Math.Max(0.1, Math.Max(4.0 * state.Usual / state.PacketRate, end / 100));
-                if (Math.Max(cut, state.Timed - end) > little) { track.Unsupported(Uncertain); return; }
+                if (state.Lost || Math.Max(cut, state.Timed - end) > little) { track.Unsupported(Uncertain); return; }
                 // The clock of a phone may run a little slower than its microphone, and where files were joined a packet may count for less.
                 if (state.Timed < all && state.Timed > all - little) cut = state.Timed - end;
             }
@@ -124,7 +131,7 @@ internal static class Mp4
     /// Whether a time in the edit list surely points at the packet we think it does. Not when packets are missing or begin at another time
     /// than the clock of the file says: then something that was cut out could come back.
     /// </summary>
-    private static bool IsCertain(State state) => state is { Missing: 0, Drift: < Aside };
+    private static bool IsCertain(State state) => state is { Lost: false, Missing: 0, Drift: < Aside };
 
     /// <summary>
     /// Several parts of the track one after another, as an editor leaves them that only marks what was cut out. What lies between them
@@ -217,8 +224,8 @@ internal static class Mp4
     }
 
     /// <summary>
-    /// A wrong size of another box can hide the edit list, and playing everything would be a mistake then. So we look for what must be one,
-    /// from this track to the next: the name alone also stands in "Vogelstimmen".
+    /// A wrong size can hide the edit list, and playing everything would be a mistake then. So we look for what must be one, from this
+    /// track to the next: the name alone also stands in "Vogelstimmen", so the size has to be right or the name of the outer box before it.
     /// </summary>
     private static bool HidesEdits(ReadOnlySpan<byte> movie, ReadOnlySpan<byte> box)
     {
@@ -231,6 +238,7 @@ internal static class Mp4
             if (next < 0 || (at += next) + 12 > rest.Length) return false;
             long size = BinaryPrimitives.ReadUInt32BigEndian(rest[(at - 4)..]), count = BinaryPrimitives.ReadUInt32BigEndian(rest[(at + 8)..]);
             if (rest[at + 4] <= 1 && count > 0 && size == 16 + count * (rest[at + 4] == 1 ? 20 : 12)) return true;
+            if (at >= 8 && rest[(at - 8)..].StartsWith("edts"u8)) return true;
         }
         return false;
     }
@@ -475,7 +483,7 @@ internal static class Mp4
     {
         for (var at = 0; at < fragment.Length;)
         {
-            if (!ReadBox(fragment[at..], out var name, out var header, out var size) || size > fragment.Length - at) { track.Complete = false; break; }
+            if (!ReadBox(fragment[at..], out var name, out var header, out var size) || size > fragment.Length - at) { (track.Complete, state.Lost) = (false, true); break; }
             var box = fragment.Slice(at + header, (int)size - header);
             at += (int)size;
             if (name != "traf"u8.Tag) continue;
@@ -511,7 +519,7 @@ internal static class Mp4
         var offset = origin;
         for (var at = 0; at < boxes.Length;)
         {
-            if (!ReadBox(boxes[at..], out var name, out var header, out var size) || size > boxes.Length - at) { track.Complete = false; break; }
+            if (!ReadBox(boxes[at..], out var name, out var header, out var size) || size > boxes.Length - at) { (track.Complete, state.Lost) = (false, true); break; }
             var box = boxes.Slice(at + header, (int)size - header);
             at += (int)size;
             if (name != "trun"u8.Tag || box.Length < 8) continue;
@@ -524,7 +532,7 @@ internal static class Mp4
             var step = before + ((flags & 0x200) != 0 ? 4 : 0) + ((flags & 0x400) != 0 ? 4 : 0) + ((flags & 0x800) != 0 ? 4 : 0);
             for (var i = 0L; i < count; i++, field += step)
             {
-                if (step > 0 && field + step > box.Length) { track.Complete = false; break; }
+                if (step > 0 && field + step > box.Length) { (track.Complete, state.Lost) = (false, true); break; }
                 var length = (flags & 0x200) != 0 ? BinaryPrimitives.ReadUInt32BigEndian(box[(field + before)..]) : usual;
                 if (!AddPacket(data, offset, length, own, state, track)) return track.Verdict == Verdict.Fine;
                 offset += length;
