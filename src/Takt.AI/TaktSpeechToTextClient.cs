@@ -121,7 +121,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                     TimeSpan? from = update.StartTime is { } s ? Place(part, s) : null, to = update.EndTime is { } e ? Place(part, e) : null;
                     begin ??= from;
                     end = to ?? end;
-                    if (first) (from, to) = (begin, end);
+                    if (first) (from, to) = (begin, begin > end ? null : end);
                     // What comes before the first word may be all there is, and a part without words has no say in where the text begins or ends.
                     if (!words) (from, to) = (null, null);
                     yield return new()

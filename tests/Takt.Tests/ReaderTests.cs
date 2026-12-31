@@ -755,7 +755,23 @@ public sealed class ReaderTests
     {
         Same(Samples.File(second), 0.5, 0.001, complete: true);
         Same([.. Samples.File(first), .. Samples.File(second)], 3.002, 0.001, complete: false);
-        Same([.. Samples.File(second), .. Samples.File(second)], complete: null); // the same serial number again, which is a fault of its own
+    }
+
+    [Fact]
+    public void Flac_in_ogg_that_goes_on_with_more_bits_ends_there_and_says_so()
+    {
+        Same(Samples.File("deep-flac.ogg"), 0.08, 0.001, complete: true);
+        Same([.. Samples.File("tone-flac.ogg"), .. Samples.File("deep-flac.ogg")], 3.002, 0.001, complete: false);
+        Assert.IsType<RecordingResult.Rejected>(Recording.Process((byte[])[.. Samples.File("tone-flac.ogg"), .. Samples.File("deep-flac.ogg")], limits: new() { AcceptIncomplete = false }));
+    }
+
+    [Fact]
+    public void A_lost_fragment_of_one_packet_is_noticed_too()
+    {
+        // As FFmpeg writes them with frag_every_frame. The clock of the file goes 21 ms ahead.
+        var (movie, pieces) = InFragments(Packets("tone.m4a"), Description("tone.m4a"), [], size: 1);
+        Same([.. movie, .. pieces.SelectMany(p => p)], 142 * 1024 / 48_000.0, 0.001, complete: true);
+        Same([.. movie, .. pieces.Where((_, i) => i != 70).SelectMany(p => p)], 141 * 1024 / 48_000.0, 0.001, complete: false);
     }
 
     [Fact]

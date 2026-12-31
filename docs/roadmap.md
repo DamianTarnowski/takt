@@ -149,11 +149,11 @@ The worst one was in the edit list of MP4. Some editors only mark the middle of 
 What we know and leave as it is:
 
 - A pause in the times of WebM blocks or of MP4 fragments does not make a recording incomplete, because browsers write it when somebody pauses. Only when the number of an MP4 fragment is missing as well, one is lost. The pause itself does not come out, and neither does an empty edit in the middle of an MP4: what follows then comes earlier than in a player.
-- Ogg with Vorbis or FLAC that goes on with another number of channels or another rate is read up to there and marked as not complete.
+- Ogg with Vorbis or FLAC that goes on with another number of channels, another rate or other bits is read up to there and marked as not complete.
 - `RecordingInfo` can say up to one page too little for a piece cut out of a longer Vorbis stream, because its packets do not say how long they are. What comes out is whole.
 - An MP4 with AAC over 48 kHz or more than two channels, and WAV with 12 or 20 bits, is refused as unsupported.
 - In fragmented MP4 with several tracks and without any places in `tfhd` and `trun` the sound cannot be found, and the file is refused. We have not seen a program that writes this.
-- Only the first sound track that is switched on is read. When we cannot read it, the file is refused, because another one may be a comment or another language, unless the file itself names it as the fallback of the first.
+- Only the first sound track that is switched on is read, or the first of all when none is. When we cannot read it, the file is refused, because another one may be a comment or another language, unless the file itself names it as the fallback of the first.
 - At every join of MP3 files put together, some 25 to 50 ms of silence stay that the encoder of the next one put in front. FFmpeg plays them too.
 - The limit of length counts all that has to be decoded, also what an edit list leaves out.
 

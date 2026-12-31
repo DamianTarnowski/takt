@@ -324,6 +324,28 @@ public sealed class SpeechToTextTests
         }
     }
 
+    [Theory, InlineData(1.0, 2.0, 3.0), InlineData(1.0, null, null), InlineData(1.0, 2.0, null), InlineData(null, 2.0, null), InlineData(2.0, 1.0, null)]
+    public async Task No_piece_of_the_text_ends_before_it_begins(double? endBefore, double? begin, double? endAfter)
+    {
+        var client = new Scripted((_, _) => Speak()).AsBuilder().UseTakt().Build();
+        var updates = await client.GetStreamingTextAsync(new MemoryStream(Say("0123"))).ToListAsync();
+        Assert.All(updates, u => Assert.False(u.EndTime < u.StartTime, $"{u.StartTime} - {u.EndTime}"));
+        var whole = updates.ToSpeechToTextResponse();
+        var part = Assert.Single(whole.GetTaktReport()!.Parts);
+        var (from, to) = (begin ?? 0, endAfter ?? endBefore ?? double.MaxValue);
+        Assert.Equal(from <= to ? part.Start + TimeSpan.FromSeconds(from) : part.Start, whole.StartTime);
+        Assert.Equal(from <= to && to < 100 ? part.Start + TimeSpan.FromSeconds(to) : part.Start + part.Duration, whole.EndTime);
+
+        async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak()
+        {
+            await Task.CompletedTask;
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, EndTime = Seconds(endBefore) };
+            yield return new("Hello") { StartTime = Seconds(begin) };
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.SessionClose, EndTime = Seconds(endAfter) };
+        }
+        static TimeSpan? Seconds(double? value) => value is { } v ? TimeSpan.FromSeconds(v) : null;
+    }
+
     [Fact]
     public async Task A_part_without_words_does_not_move_the_beginning_of_the_text()
     {

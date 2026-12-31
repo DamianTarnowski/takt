@@ -114,6 +114,20 @@ public sealed class ContainerTests
         Assert.Equal(whole.Bytes, piece.Bytes);
     }
 
+    [Theory, InlineData(0, 0), InlineData(0, 160_000), InlineData(1, 160_000)]
+    public void Flac_in_ogg_need_not_say_how_many_headers_it_has(int headers, int later)
+    {
+        var file = Samples.File("tone-flac.ogg");
+        var count = file.AsSpan().IndexOf("\u007FFLAC"u8) + 7;
+        Assert.Equal((0, 1), (file[count], file[count + 1]));
+        file[count + 1] = (byte)headers; // zero means that nobody knows
+        file = Positions(file, (position, _) => position > 0 ? position + later : position);
+        var done = RecordingTests.Done(file);
+        Assert.Equal(3.002, done.Source.Duration.TotalSeconds, 0.0001);
+        Assert.True(done.Complete);
+        Assert.Equal(RecordingTests.Done(Samples.File("tone-flac.ogg")).Bytes, done.Bytes);
+    }
+
     [Fact]
     public void A_page_with_a_broken_size_does_not_take_the_next_ones_with_it()
     {

@@ -14,6 +14,7 @@ internal static class Ogg
     {
         Link? link = null;
         var known = false;   // the first stream with sound in it decides about codec, rate and channels
+        var bits = 0;        // and for FLAC about the bits of a sample
         var ended = false;
         var broken = 0;
         // Every turn moves forward by at least one byte.
@@ -60,11 +61,11 @@ internal static class Ogg
                 (link, ended) = (start, false);
                 if (!known)
                 {
-                    (track.Codec, track.SampleRate, track.Channels) = (link.Codec, link.Rate, channels);
+                    (track.Codec, track.SampleRate, track.Channels, bits) = (link.Codec, link.Rate, channels, link.Bits);
                     if (link.Codec == RecordingCodec.Opus) track.Setup = head.ToArray();
                 }
-                // The decoder of Vorbis and FLAC reads the file by itself and ends where the number of channels or the rate changes.
-                else if (link.Codec != track.Codec || (link.Codec == RecordingCodec.Opus ? !GoOn(head.ToArray(), track) : (channels, link.Rate) != (track.Channels, track.SampleRate)))
+                // The decoder of Vorbis and FLAC reads the file by itself and ends where one of these changes.
+                else if (link.Codec != track.Codec || (link.Codec == RecordingCodec.Opus ? !GoOn(head.ToArray(), track) : (channels, link.Rate, link.Bits) != (track.Channels, track.SampleRate, bits)))
                 {
                     (link, track.Complete) = (null, false); // sound of another kind, which does not fit in one recording
                 }
@@ -89,10 +90,11 @@ internal static class Ogg
         public int Rate { get; } = rate;
         public int PreSkip { get; } = preSkip;
         public int Headers { get; set; } = headers;    // header packets still to come
+        public int Bits { get; init; }                 // of a sample, for FLAC
         public int Longest { get; init; }              // frames that a packet can hold, for Vorbis and FLAC
         public uint NextPage { get; set; } = 1;
         public bool Audio { get; set; }
-        public int Open { get; set; }                  // frames of a packet that goes on in the next page
+        public int Open { get; set; }                  // frames of a packet that goes on in the next page, -1 for a header
         public MemoryStream Begun { get; } = new();    // and its bytes so far
         public long Counted { get; set; }
         public int LastPage { get; set; }              // frames that end in the last page
@@ -112,7 +114,7 @@ internal static class Ogg
         else if (packet.Length >= 51 && packet.StartsWith("\u007FFLAC"u8) && Flac.ReadStreamInfo(packet[13..], out var info))
         {
             channels = info.Channels;
-            link = new(serial, RecordingCodec.Flac, info.Rate, 0, BinaryPrimitives.ReadUInt16BigEndian(packet[7..])) { Longest = 65_535 };
+            link = new(serial, RecordingCodec.Flac, info.Rate, 0, BinaryPrimitives.ReadUInt16BigEndian(packet[7..])) { Bits = info.Bits, Longest = 65_535 };
         }
         else return null;
         return link.Rate < Wav.LowestRate || channels == 0 ? null : link;
@@ -155,6 +157,7 @@ internal static class Ogg
             at += laces[i];
             if (laces[i] == 255) continue;
             if (link.Headers > 0) link.Headers--;
+            else if (link.Codec == RecordingCodec.Flac && (going ? link.Open < 0 : IsHeader(page[start..at]))) { } // their number may be left open
             else
             {
                 packets++;
@@ -186,7 +189,7 @@ internal static class Ogg
             if (!going) link.Begun.SetLength(0);
             if (link.Open > 0 && track.KeepsPackets) link.Begun.Write(page[start..at]);
         }
-        else if (start < at && link.Headers == 0 && !going && known) link.Open = Flac.Frames(page[start..at], track.Channels);
+        else if (start < at && link.Headers == 0 && !going && known) link.Open = IsHeader(page[start..at]) ? -1 : Flac.Frames(page[start..at], track.Channels);
         if (packets == 0) return true;
         link.Audio = true;
         if (position < 0) track.Complete = false; // a page where a packet ends must say where it is
@@ -210,6 +213,9 @@ internal static class Ogg
         link.Counted += more;
         return track.Add(more / (double)link.Rate);
     }
+
+    /// <summary>Every packet of FLAC with sound begins with this byte and no header does (RFC 9639, section 10.1).</summary>
+    private static bool IsHeader(ReadOnlySpan<byte> packet) => packet.Length > 0 && packet[0] != 0xFF;
 
     private static void Finish(Link link, Track track, bool ended)
     {

@@ -558,7 +558,7 @@ internal static class Mp4
                 state.Drift = Math.Max(state.Drift, Math.Abs(begin - before));
                 state.Timed = Math.Max(state.Timed, begin);
                 // A number and time left out together are a lost fragment. Time alone is left out when somebody pauses, a number when a track is removed.
-                if (state.Skipped && begin - before > state.Behind + 0.1) track.Complete = false;
+                if (state.Skipped && begin - before > state.Behind + state.Usual / 2.0 / state.PacketRate) track.Complete = false;
                 (state.Skipped, state.Behind) = (false, begin - before);
             }
             if (!ReadRuns(box, origin, usual, own, data, state, track)) return false;
