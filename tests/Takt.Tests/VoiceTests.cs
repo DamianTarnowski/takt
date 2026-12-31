@@ -52,6 +52,15 @@ public sealed class VoiceTests
         Assert.All(Assert.IsType<RecordingResult.Split>(Recording.Split(Noise(60, level, 0), TimeSpan.FromSeconds(10))).Parts, p => Assert.False(p.MayHoldSpeech));
     }
 
+    [Theory, InlineData(1_584, 1_600), InlineData(1_455, 1_600), InlineData(0, 1_600), InlineData(1_519, 1_681)]
+    public void The_last_tenth_of_a_second_counts_as_much_as_any_other(int quiet, int loud)
+    {
+        var file = new byte[44 + (quiet + loud) * 2];
+        Samples.WavHeader(file, Rate, 1);
+        for (var i = quiet; i < quiet + loud; i++) BinaryPrimitives.WriteInt16LittleEndian(file.AsSpan(44 + i * 2), (short)(i / 8 % 2 == 0 ? 330 : -330));
+        Assert.Equal(-39.9, RecordingTests.Done(file).LoudestDb, 0.11);
+    }
+
     [Theory, InlineData(10, 0.2, -20, -35), InlineData(60, 0.2, -30, -45), InlineData(2, 1, -40, -50), InlineData(600, 0.3, -20, -40)]
     public void One_word_in_long_noise_may_be_speech(double seconds, double word, double loud, double room)
     {
@@ -302,6 +311,25 @@ public sealed class VoiceTests
                 return GC.GetAllocatedBytesForCurrentThread() - before;
             }));
         }
+    }
+
+    [Theory, InlineData(48_000, 24_000), InlineData(48_000, 16_000), InlineData(8_000, 192_000), InlineData(44_100, 48_000)]
+    public void Pieces_that_end_inside_a_sample_do_not_make_live_sound_allocate_later(int from, int to)
+    {
+        // The second odd piece puts the samples back in order, and the piece after it has one more of them at once than all before.
+        var (odd, even) = (new byte[from / 50 * 2 - 1], new byte[from / 50 * 2]);
+        var least = long.MaxValue;
+        for (var attempt = 0; attempt < 5 && least > 0; attempt++)
+        {
+            var other = new PcmResampler(from, to);
+            other.Process(odd);
+            for (var i = 0; i < 100; i++) other.Process(even);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            other.Process(odd);
+            other.Process(even);
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+        Assert.Equal(0, least);
     }
 
     [Fact]

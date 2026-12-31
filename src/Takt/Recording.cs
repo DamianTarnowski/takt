@@ -16,7 +16,7 @@ public static class Recording
     /// quietest moment of a stretch of up to 30 seconds, which in speech is a pause. The search does not go beyond that stretch.
     /// Services for speech-to-text limit the size of one file, and several parts can be transcribed at once.
     /// </summary>
-    /// <exception cref="ArgumentException">The request itself makes no sense, or a part would be shorter than 5 seconds. A bad file never throws.</exception>
+    /// <exception cref="ArgumentException">The request itself makes no sense, or <paramref name="longestPart"/> is under 5 seconds. A bad file never throws.</exception>
     public static RecordingResult Split(ReadOnlyMemory<byte> data, TimeSpan longestPart, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(longestPart, TimeSpan.FromSeconds(5));
@@ -46,7 +46,7 @@ public static class Recording
     /// Reads the stream as <see cref="ProcessAsync(Stream, RecordingRequest?, RecordingLimits?, CancellationToken)"/> does and cuts the
     /// recording as <see cref="Split"/> does.
     /// </summary>
-    /// <exception cref="ArgumentException">The request itself makes no sense, or a part would be shorter than 5 seconds. A bad file never throws.</exception>
+    /// <exception cref="ArgumentException">The request itself makes no sense, or <paramref name="longestPart"/> is under 5 seconds. A bad file never throws.</exception>
     public static Task<RecordingResult> SplitAsync(Stream content, TimeSpan longestPart, RecordingRequest? request = null, RecordingLimits? limits = null, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(longestPart, TimeSpan.FromSeconds(5));

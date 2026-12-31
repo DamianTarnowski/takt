@@ -84,13 +84,14 @@ public sealed record RecordingRequest
     internal void Validate()
     {
         if (!Enum.IsDefined(Output)) throw new ArgumentOutOfRangeException(nameof(Output), Output, "There is no such output.");
-        if (SampleRate is { } rate)
+        if (SampleRate is { } rate && Output != RecordingOutput.Opus)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(rate, 8_000, nameof(SampleRate));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(rate, 192_000, nameof(SampleRate));
         }
         ArgumentOutOfRangeException.ThrowIfLessThan(Channels, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(Channels, 2);
+        if (Output != RecordingOutput.Opus) return;
         ArgumentOutOfRangeException.ThrowIfLessThan(Bitrate, 6_000);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(Bitrate, 256_000);
     }

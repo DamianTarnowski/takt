@@ -62,9 +62,11 @@ The parts are about equally long and together they are the whole recording, samp
 
 ## With Microsoft.Extensions.AI
 
-The package `Takt.AI` puts all of this in front of any speech-to-text service behind `ISpeechToTextClient`, with one line:
+The package `Takt.AI` puts all of this in front of any speech-to-text service behind `ISpeechToTextClient`, with one line. Here it is OpenAI, which needs the package `Microsoft.Extensions.AI.OpenAI` as well:
 
 ```csharp
+using Microsoft.Extensions.AI;
+using OpenAI;
 using Takt.AI;
 
 ISpeechToTextClient client = new OpenAIClient(key).GetAudioClient("gpt-transcribe").AsISpeechToTextClient()
@@ -83,7 +85,7 @@ var response = await client.GetTextAsync(request.Body, new() { SpeechLanguage = 
 
 A recording of 9.6 minutes from a browser, through `gpt-transcribe`: 18 s whole, 15 s in parts of a minute four at a time, 7 s ten at a time, with 3.7, 4.6 and 4.4% of wrong words. So cut short only when you are in a hurry.
 
-`ISpeechToTextClient` is still marked as experimental (`MEAI001`). Do not pass on the content type of the original, because the service gets another file.
+`ISpeechToTextClient` is still marked as experimental, and a project that uses it does not compile without `<NoWarn>$(NoWarn);MEAI001</NoWarn>`. Do not pass on the content type of the original, because the service gets another file.
 
 ## Voice messages and voice assistants
 

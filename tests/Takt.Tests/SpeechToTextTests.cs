@@ -308,6 +308,23 @@ public sealed class SpeechToTextTests
     }
 
     [Fact]
+    public async Task Times_that_come_before_the_first_word_belong_to_it()
+    {
+        var client = new Scripted((_, _) => Speak()).AsBuilder().UseTakt().Build();
+        var whole = (await client.GetStreamingTextAsync(new MemoryStream(Say("0123"))).ToListAsync()).ToSpeechToTextResponse();
+        var part = Assert.Single(whole.GetTaktReport()!.Parts);
+        Assert.Equal((part.Start + part.Response!.StartTime, part.Start + part.Response.EndTime), (whole.StartTime, whole.EndTime));
+        Assert.Equal(TimeSpan.FromSeconds(0.5), whole.EndTime - whole.StartTime);
+
+        static async IAsyncEnumerable<SpeechToTextResponseUpdate> Speak()
+        {
+            await Task.CompletedTask;
+            yield return new() { Kind = SpeechToTextResponseUpdateKind.TextUpdated, StartTime = TimeSpan.FromSeconds(0.25), EndTime = TimeSpan.FromSeconds(0.75) };
+            yield return new("Hello");
+        }
+    }
+
+    [Fact]
     public async Task A_part_without_words_does_not_move_the_beginning_of_the_text()
     {
         var client = new Scripted((call, _) => Speak(call)).AsBuilder().UseTakt(InShortParts with { MaxConcurrency = 1 }).Build();
@@ -361,7 +378,7 @@ public sealed class SpeechToTextTests
     }
 
     [Theory, InlineData("Dzień dobry.", "Co słychać?", "Dzień dobry. Co słychać?"), InlineData("One ", "two", "One two"), InlineData("one", " two", "one two"),
-     InlineData("你好。", "谢谢", "你好。谢谢"), InlineData("こんにちは", "さようなら", "こんにちはさようなら"), InlineData("你好", "Takt", "你好 Takt"), InlineData("안녕", "하세요", "안녕 하세요")]
+     InlineData("你好。", "谢谢", "你好。谢谢"), InlineData("こんにちは", "さようなら", "こんにちはさようなら"), InlineData("你好", "Takt", "你好 Takt"), InlineData("안녕", "하세요", "안녕 하세요"), InlineData("𠮷", "田", "𠮷田"), InlineData("田", "𠮷", "田𠮷"), InlineData("😀", "ok", "😀 ok")]
     public async Task Parts_are_joined_as_the_language_wants(string first, string second, string together)
     {
         var listener = new Listener { Words = call => call == 0 ? first : call == 1 ? second : "" };

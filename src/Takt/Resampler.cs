@@ -120,7 +120,7 @@ internal sealed class Resampler
 
     private void Reserve(int frames)
     {
-        if (_ready.Length < frames * _channels) _ready = new float[frames * _channels];
+        if (_ready.Length < frames * _channels) _ready = new float[frames * _channels * 2]; // pieces of the same length may give a sample more or less
     }
 
     private static float[] Weights(int phases, int taps, int stride, double band)

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.AI;
 
@@ -119,10 +120,10 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
                     words |= first;
                     TimeSpan? from = update.StartTime is { } s ? Place(part, s) : null, to = update.EndTime is { } e ? Place(part, e) : null;
                     begin ??= from;
-                    if (first) from = begin;
+                    end = to ?? end;
+                    if (first) (from, to) = (begin, end);
                     // What comes before the first word may be all there is, and a part without words has no say in where the text begins or ends.
                     if (!words) (from, to) = (null, null);
-                    end = to ?? end;
                     yield return new()
                     {
                         Kind = session ? SpeechToTextResponseUpdateKind.TextUpdated : update.Kind,
@@ -242,7 +243,7 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
     /// <summary>Puts a space between the text of two parts, where the language has spaces.</summary>
     private sealed class Seam
     {
-        private char _last = ' ';
+        private Rune _last = new(' ');
         private bool _open;
 
         public void NextPart() => _open = true;
@@ -251,12 +252,14 @@ public sealed class TaktSpeechToTextClient : DelegatingSpeechToTextClient
         public TextContent? Before(AIContent content)
         {
             if (content is not TextContent { Text: { Length: > 0 } words }) return null;
-            var tight = !_open || char.IsWhiteSpace(_last) || char.IsWhiteSpace(words[0]) || (HasNoSpaces(_last) && HasNoSpaces(words[0]));
-            (_open, _last) = (false, words[^1]);
+            Rune.DecodeFromUtf16(words, out var first, out _); // some names are written with characters that take two chars
+            var tight = !_open || Rune.IsWhiteSpace(_last) || Rune.IsWhiteSpace(first) || (HasNoSpaces(_last) && HasNoSpaces(first));
+            Rune.DecodeLastFromUtf16(words, out _last, out _);
+            _open = false;
             return tight ? null : new(" ");
         }
 
         /// <summary>Chinese and Japanese, with their punctuation.</summary>
-        private static bool HasNoSpaces(char c) => c is >= '\u3000' and <= '\u30FF' or >= '\u3400' and <= '\u9FFF' or >= '\uF900' and <= '\uFAFF' or >= '\uFF00' and <= '\uFFEF';
+        private static bool HasNoSpaces(Rune c) => c.Value is >= 0x3000 and <= 0x30FF or >= 0x3400 and <= 0x9FFF or >= 0xF900 and <= 0xFAFF or >= 0xFF00 and <= 0xFFEF or >= 0x20000 and <= 0x3FFFF;
     }
 }

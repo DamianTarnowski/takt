@@ -150,6 +150,15 @@ public sealed class RecordingTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Recording.Process(file, limits: new() { MaxDuration = TimeSpan.Zero }));
     }
 
+    [Fact]
+    public void What_an_output_ignores_may_be_anything()
+    {
+        var file = Samples.File("tone.wav");
+        Assert.Equal(Done(file).Bytes, Done(file, new() { Bitrate = 0 }).Bytes);
+        Assert.Equal(48_000, Done(file, new() { Output = RecordingOutput.Opus, SampleRate = 1 }).SampleRate);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Recording.Process(file, new() { Output = RecordingOutput.Opus, Bitrate = 0 }));
+    }
+
     internal static RecordingResult.Done Done(byte[] file, RecordingRequest? request = null)
     {
         var result = Recording.Process(file, request);

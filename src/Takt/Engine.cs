@@ -217,8 +217,16 @@ internal sealed class Level(int rate, int channels)
         }
     }
 
-    /// <summary>The end that does not fill a step counts together with the steps before it.</summary>
-    public double Decibels => Of(Math.Max(_loudest, (_last.Sum() + _sum) / Math.Max(1, Math.Min(_steps, _last.Length) * _step + _count)));
+    /// <summary>The end that does not fill a step counts together with the steps before it, of which the oldest then counts only in part.</summary>
+    public double Decibels
+    {
+        get
+        {
+            var (sum, samples) = (_last.Sum() + _sum, _steps * _step + _count);
+            if (_steps >= _last.Length) (sum, samples) = (sum - _last[_steps % _last.Length] * _count / _step, _last.Length * _step);
+            return Of(Math.Max(_loudest, sum / Math.Max(1, samples)));
+        }
+    }
 
     public static double Of(double power) => power <= 1e-12 ? -120 : Math.Round(Math.Min(0, 10 * Math.Log10(power)), 1);
 }
