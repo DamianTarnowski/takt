@@ -1,6 +1,13 @@
 # Takt
 
-Safe handling of user-uploaded recordings for .NET 10 and 11, without FFmpeg. *Takt* is Polish for a bar of music.
+[![NuGet](https://img.shields.io/nuget/vpre/Takt)](https://www.nuget.org/packages/Takt) [![Downloads](https://img.shields.io/nuget/dt/Takt)](https://www.nuget.org/packages/Takt) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/DamianTarnowski/takt/blob/main/LICENSE)
+
+**Safe handling of user-uploaded recordings for .NET 10 and 11, without FFmpeg.** *Takt* is Polish for a bar of music.
+
+```
+dotnet add package Takt --prerelease
+dotnet add package Takt.AI --prerelease    # in front of ISpeechToTextClient, brings Takt with it
+```
 
 ```csharp
 var result = Recording.Process(bytes);   // from a browser, a phone or a messenger
@@ -123,6 +130,6 @@ Format detection, all container readers, length measurement, limits, the resampl
 
 ## Status
 
-Early development. No package on NuGet yet, and the API may change.
+Early development: the API may still change between previews. A file that makes Takt throw, hang or use memory out of proportion to the limits is a security bug, see [SECURITY.md](https://github.com/DamianTarnowski/takt/blob/main/SECURITY.md).
 
 AAC is covered by patents in some countries. If you distribute a product that decodes it, check whether you need a licence.

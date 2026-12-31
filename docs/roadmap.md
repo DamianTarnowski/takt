@@ -15,8 +15,7 @@ We do not plan our own Opus, AAC or MP3 decoder: OneAudio is managed code alread
 ## Order
 
 1. First real application, with FFmpeg beside it for the formats Takt does not know. The code is written; what real phones send it is still to be seen.
-2. First package on NuGet.
-3. More of what phones record: AMR and ALAC, if somebody needs them.
+2. More of what phones record: AMR and ALAC, if somebody needs them.
 
 **Silence in the middle stays.** Three sentences of FLEURS with pauses of 5 and 10 s between them and 5 s at the end, 30 recordings with five backgrounds, 1460 words, Whisper, one run each:
 

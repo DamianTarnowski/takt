@@ -5,6 +5,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IsAotCompatible>true</IsAotCompatible>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <!-- ISpeechToTextClient is still marked as experimental. -->
     <NoWarn>$(NoWarn);MEAI001</NoWarn>
   </PropertyGroup>
@@ -13,5 +14,6 @@
     <ProjectReference Include="../Takt/Takt.csproj" />
     <None Include="../../README.md" Pack="true" PackagePath="/" Visible="false" />
     <None Include="../../NOTICE" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="../icon.png" Pack="true" PackagePath="/" Visible="false" />
   </ItemGroup>
 </Project>
