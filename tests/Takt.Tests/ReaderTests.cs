@@ -750,6 +750,96 @@ public sealed class ReaderTests
         Same([.. info, .. block, .. "TAG"u8, .. new byte[125]], 63 / 8000.0, 0.0001, complete: true);
     }
 
+    [Theory, InlineData("tone-flac.ogg", "stereo-flac.ogg"), InlineData("tone-vorbis.ogg", "stereo-vorbis.ogg")]
+    public void Ogg_that_goes_on_with_other_channels_ends_there_and_says_so(string first, string second)
+    {
+        Same(Samples.File(second), 0.5, 0.001, complete: true);
+        Same([.. Samples.File(first), .. Samples.File(second)], 3.002, 0.001, complete: false);
+        Same([.. Samples.File(second), .. Samples.File(second)], complete: null); // the same serial number again, which is a fault of its own
+    }
+
+    [Fact]
+    public void A_lost_fragment_makes_a_recording_incomplete_when_its_number_and_the_clock_say_so()
+    {
+        var file = Samples.File("tone-fragments.mp4");
+        var starts = new List<int>();
+        for (var at = 0; file.AsSpan(at).IndexOf("moof"u8) is var next and >= 0; at = starts[^1] + 8) starts.Add(at + next - 4);
+        Same(file, 142 * 1024 / 48_000.0, 0.001, complete: true);
+        Same([.. file[..starts[1]], .. file[starts[2]..]], 118 * 1024 / 48_000.0, 0.001, complete: false);
+        // One of the two alone is no proof. The clock goes on when somebody pauses, and numbers are missing where a track was removed.
+        var numbers = file.ToArray();
+        foreach (var start in starts.Skip(2)) numbers[start + 8 + 15] += 3;
+        Same(numbers, 142 * 1024 / 48_000.0, 0.001, complete: true);
+        var clock = file.ToArray();
+        foreach (var start in starts.Skip(2)) clock[start + clock.AsSpan(start).IndexOf("tfdt"u8) + (clock[start + clock.AsSpan(start).IndexOf("tfdt"u8) + 4] == 1 ? 13 : 9)] += 1;
+        Same(clock, 142 * 1024 / 48_000.0, 0.001, complete: true);
+    }
+
+    [Theory, InlineData(4), InlineData(8), InlineData(16)]
+    public void Sizes_of_packets_may_be_written_short(int bits)
+    {
+        List<byte[]> packets = [.. Enumerable.Range(0, 51).Select(i => i % 3 == 0 ? Silence : [.. Silence, 0xFF])];
+        var file = Mp4(packets, Description("tone-opus.mp4"));
+        var expected = RecordingTests.Done(file).Bytes;
+        var at = file.AsSpan().IndexOf("stsz"u8);
+        "stz2"u8.CopyTo(file.AsSpan(at));
+        file.AsSpan(at + 8, 4).Clear();
+        file[at + 11] = (byte)bits;
+        var sizes = file.AsSpan(at + 16, 4 * packets.Count);
+        sizes.Clear();
+        for (var i = 0; i < packets.Count; i++)
+            if (bits == 4) sizes[i / 2] |= (byte)(packets[i].Length << (i % 2 == 0 ? 4 : 0));
+            else sizes[bits / 8 * (i + 1) - 1] = (byte)packets[i].Length;
+        Same(file, complete: true);
+        Assert.Equal(expected, RecordingTests.Done(file).Bytes);
+        file[at + 11] = 12;
+        Assert.False(RecordingInfo.TryRead(file, out _));
+    }
+
+    [Fact]
+    public void Aac_that_lists_its_channels_one_by_one_is_read()
+    {
+        var file = Samples.File("stereo-pce.m4a");
+        Same(file, 1, 0.001, complete: true);
+        var done = RecordingTests.Done(file);
+        Assert.Equal((RecordingCodec.Aac, 2, 48_000), (done.Source.Codec, done.Source.Channels, done.Source.SampleRate));
+        Assert.Equal(RecordingTests.Done(Samples.File("tone.wav")).LoudestDb - 3, done.LoudestDb, 0.5); // FFmpeg takes 3 dB off when it makes two channels of one
+    }
+
+    [Fact]
+    public void He_aac_is_said_to_have_the_rate_that_comes_out()
+    {
+        Assert.True(RecordingInfo.TryRead(Samples.File("tone-apple-he.m4a"), out var info));
+        Assert.Equal(48_000, info.SampleRate);
+        Assert.Equal(48_000, RecordingTests.Done(Samples.File("tone-apple-he.m4a"), new() { SampleRate = null }).SampleRate);
+    }
+
+    [Fact]
+    public void A_track_that_is_switched_off_in_matroska_is_not_the_recording()
+    {
+        // One second in mono, then a second and a half in stereo.
+        var file = Samples.File("two-tracks.mkv");
+        Tells(file, 1, 1);
+        var flags = new List<int>();
+        for (var at = 0; file.AsSpan(at).IndexOf("A_OPUS"u8) is var next and >= 0; at = flags[^1] + 6) flags.Add(at + next);
+        Assert.Equal(2, flags.Count);
+        var flag = file.AsSpan(0, flags[0]).LastIndexOf((ReadOnlySpan<byte>)[0x88, 0x81, 0]); // "not the default" becomes "off"
+        file[flag] = 0xB9;
+        Tells(file, 2, 1.5);
+        "XX"u8.CopyTo(file.AsSpan(flags[0] + 2));
+        Tells(file, 2, 1.5);
+        file[flag + 2] = 1;
+        Assert.False(RecordingInfo.TryRead(file, out _));
+        "OP"u8.CopyTo(file.AsSpan(flags[0] + 2));
+        Tells(file, 1, 1);
+
+        static void Tells(byte[] file, int channels, double seconds)
+        {
+            Same(file, seconds, 0.01, complete: true);
+            Assert.Equal(channels, RecordingTests.Done(file).Source.Channels);
+        }
+    }
+
     /// <summary>What is measured has to be what comes out.</summary>
     private static void Same(byte[] file, double? seconds = null, double tolerance = 0.1, bool? complete = null)
     {

@@ -148,7 +148,9 @@ The worst one was in the edit list of MP4. Some editors only mark the middle of 
 
 What we know and leave as it is:
 
-- A pause in the times of WebM blocks or of MP4 fragments does not make a recording incomplete, because browsers write it when somebody pauses.
+- A pause in the times of WebM blocks or of MP4 fragments does not make a recording incomplete, because browsers write it when somebody pauses. Only when the number of an MP4 fragment is missing as well, one is lost. The pause itself does not come out, and neither does an empty edit in the middle of an MP4: what follows then comes earlier than in a player.
+- Ogg with Vorbis or FLAC that goes on with another number of channels or another rate is read up to there and marked as not complete.
+- `RecordingInfo` can say up to one page too little for a piece cut out of a longer Vorbis stream, because its packets do not say how long they are. What comes out is whole.
 - An MP4 with AAC over 48 kHz or more than two channels, and WAV with 12 or 20 bits, is refused as unsupported.
 - In fragmented MP4 with several tracks and without any places in `tfhd` and `trun` the sound cannot be found, and the file is refused. We have not seen a program that writes this.
 - Only the first sound track that is switched on is read. When we cannot read it, the file is refused, because another one may be a comment or another language, unless the file itself names it as the fallback of the first.
@@ -156,3 +158,5 @@ What we know and leave as it is:
 - The limit of length counts all that has to be decoded, also what an edit list leaves out.
 
 **Random damage missed the worst bugs.** A review of the code found them: an MP4 whose index names the same broken packet billions of times, a million tracks in a `moov`, WebM blocks full of empty packets, and two ways around the limit of length. All are fixed. Most have a file built by hand in `ContainerTests.cs`, checked to fail on the code from before the fix. Without a test of their own: the order of fields in `esds`, the fixed way of numbering FLAC blocks, trimming limited to the length of its Ogg stream, the grace over the limit cut from 1 s to 0.1 s, and samples that are not numbers in anything but WAV. Later it did find one endless loop, in the search for the next cluster of a damaged WebM, on the day it was written.
+
+**Whole files can be read wrongly too.** A review of preview.6 against the specifications found a Matroska whose first track is switched off, which we played all the same, a lost MP4 fragment that nobody was told about, AAC with its channels listed one by one and packet sizes in `stz2`, which we refused, and FLAC in Ogg that does not begin at zero, which seemed longer than it was. We had not met such a file; FFmpeg made most of them for the tests.

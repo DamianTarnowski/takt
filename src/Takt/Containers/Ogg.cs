@@ -63,7 +63,8 @@ internal static class Ogg
                     (track.Codec, track.SampleRate, track.Channels) = (link.Codec, link.Rate, channels);
                     if (link.Codec == RecordingCodec.Opus) track.Setup = head.ToArray();
                 }
-                else if (link.Codec != track.Codec || (link.Codec == RecordingCodec.Opus && !GoOn(head.ToArray(), track)))
+                // The decoder of Vorbis and FLAC reads the file by itself and ends where the number of channels or the rate changes.
+                else if (link.Codec != track.Codec || (link.Codec == RecordingCodec.Opus ? !GoOn(head.ToArray(), track) : (channels, link.Rate) != (track.Channels, track.SampleRate)))
                 {
                     (link, track.Complete) = (null, false); // sound of another kind, which does not fit in one recording
                 }
@@ -88,6 +89,7 @@ internal static class Ogg
         public int Rate { get; } = rate;
         public int PreSkip { get; } = preSkip;
         public int Headers { get; set; } = headers;    // header packets still to come
+        public int Longest { get; init; }              // frames that a packet can hold, for Vorbis and FLAC
         public uint NextPage { get; set; } = 1;
         public bool Audio { get; set; }
         public int Open { get; set; }                  // frames of a packet that goes on in the next page
@@ -105,12 +107,12 @@ internal static class Ogg
         else if (packet.Length >= 30 && packet.StartsWith("\u0001vorbis"u8))
         {
             channels = packet[11];
-            link = new(serial, RecordingCodec.Vorbis, (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(packet[12..])), 0, headers: 2);
+            link = new(serial, RecordingCodec.Vorbis, (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(packet[12..])), 0, headers: 2) { Longest = Math.Min(4096, (1 << (packet[28] >> 4)) / 2) };
         }
         else if (packet.Length >= 51 && packet.StartsWith("\u007FFLAC"u8) && Flac.ReadStreamInfo(packet[13..], out var info))
         {
             channels = info.Channels;
-            link = new(serial, RecordingCodec.Flac, info.Rate, 0, BinaryPrimitives.ReadUInt16BigEndian(packet[7..]));
+            link = new(serial, RecordingCodec.Flac, info.Rate, 0, BinaryPrimitives.ReadUInt16BigEndian(packet[7..])) { Longest = 65_535 };
         }
         else return null;
         return link.Rate < Wav.LowestRate || channels == 0 ? null : link;
@@ -147,6 +149,7 @@ internal static class Ogg
         var start = at;
         var going = (page[5] & 1) != 0;                // the first piece belongs to a packet begun earlier
         int frames = 0, packets = 0;
+        var known = link.Codec == RecordingCodec.Flac; // whether every packet said how long it is
         for (var i = 0; i < laces.Length; i++)
         {
             at += laces[i];
@@ -168,6 +171,12 @@ internal static class Ogg
                     if (length > 0 && !track.Add(length / (double)OpusPacket.Rate, packet)) return false;
                     frames += length;
                 }
+                else if (known && link.Begin < 0)
+                {
+                    var length = going ? link.Open : Flac.Frames(page[start..at], track.Channels);
+                    known = length > 0;
+                    frames += length;
+                }
             }
             (going, start, link.Open) = (false, at, 0);
         }
@@ -177,6 +186,7 @@ internal static class Ogg
             if (!going) link.Begun.SetLength(0);
             if (link.Open > 0 && track.KeepsPackets) link.Begun.Write(page[start..at]);
         }
+        else if (start < at && link.Headers == 0 && !going && known) link.Open = Flac.Frames(page[start..at], track.Channels);
         if (packets == 0) return true;
         link.Audio = true;
         if (position < 0) track.Complete = false; // a page where a packet ends must say where it is
@@ -193,8 +203,8 @@ internal static class Ogg
         }
         if (position < 0) return true;
         // For Vorbis and FLAC the position is the only cheap measure. The decoder keeps count of what really comes out. A first page that
-        // ends later than its packets can reach was cut out of a longer stream.
-        if (link.Begin < 0) link.Begin = position > packets * (link.Codec == RecordingCodec.Vorbis ? 4096L : 65_535L) ? position : 0;
+        // ends later than its packets can reach was cut out of a longer stream. Packets of FLAC say how long they are, those of Vorbis do not.
+        if (link.Begin < 0) link.Begin = known ? Math.Max(0, position - frames) : position > packets * (long)link.Longest ? position : 0;
         link.End = Math.Max(link.End, position);
         var more = link.End - link.Begin - link.Counted;
         link.Counted += more;

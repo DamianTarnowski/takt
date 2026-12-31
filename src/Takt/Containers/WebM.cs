@@ -16,12 +16,12 @@ internal static class WebM
         public long Number, Kind;
         public string Codec = "";
         public byte[] Setup = [];
-        public bool Encoded;
+        public bool Encoded, Off;
     }
 
     public static void Read(ReadOnlySpan<byte> data, Track track)
     {
-        Entry? chosen = null;
+        Entry? chosen = null, spare = null;
         var preSkip = 0;
         // Every turn moves forward by the two bytes or more that an element header takes.
         for (var at = 0; at < data.Length;)
@@ -38,6 +38,7 @@ internal static class WebM
             if (id is Segment or Tracks or Cluster)
             {
                 if (size > left) track.Complete = false;
+                if (id == Cluster && chosen is null && spare is not null && !Choose(spare)) return; // all are switched off, so the first it is
                 continue;
             }
             if (size < 0 || size > left)
@@ -48,20 +49,10 @@ internal static class WebM
                 size = left;
             }
             var body = data.Slice(at, (int)size);
-            if (id == TrackEntry && chosen is null)
+            if (id == TrackEntry && chosen is null && ReadTrack(body) is { Kind: 2 } entry)
             {
-                var entry = ReadTrack(body);
-                if (entry.Kind == 2 && entry is { Codec: "A_OPUS", Encoded: false })
-                {
-                    if (!OpusPacket.ReadHead(entry.Setup, out var channels, out preSkip)) { track.Damaged("the Opus header makes no sense"); return; }
-                    (chosen, track.Codec, track.SampleRate, track.Channels, track.Setup) = (entry, RecordingCodec.Opus, OpusPacket.Rate, channels, entry.Setup);
-                }
-                else if (entry.Kind == 2)
-                {
-                    // The first sound in the file is what players play. Another one behind it can be a comment or another language.
-                    track.Unsupported(entry.Encoded ? "encrypted or packed sound" : $"the codec {entry.Codec}");
-                    return;
-                }
+                if (entry.Off) spare ??= entry;
+                else if (!Choose(entry)) return;
             }
             else if (id == SimpleBlock && chosen is not null)
             {
@@ -75,6 +66,15 @@ internal static class WebM
         }
         if (chosen is null) track.Unsupported("no sound in it");
         else track.Trim(preSkip / (double)OpusPacket.Rate);
+
+        // The first sound that is switched on is what players play. When we cannot read it, another one behind it can be a comment or another language.
+        bool Choose(Entry entry)
+        {
+            if (entry.Encoded || entry.Codec != "A_OPUS") track.Unsupported(entry.Encoded ? "encrypted or packed sound" : $"the codec {entry.Codec}");
+            else if (!OpusPacket.ReadHead(entry.Setup, out var channels, out preSkip)) track.Damaged("the Opus header makes no sense");
+            else (chosen, track.Codec, track.SampleRate, track.Channels, track.Setup) = (entry, RecordingCodec.Opus, OpusPacket.Rate, channels, entry.Setup);
+            return chosen is not null;
+        }
     }
 
     /// <summary>After damage the next cluster is the first place where we know again what we read.</summary>
@@ -122,6 +122,7 @@ internal static class WebM
             {
                 case 0xD7: entry.Number = ReadUnsigned(value); break;
                 case 0x83: entry.Kind = ReadUnsigned(value); break;
+                case 0xB9: entry.Off = size > 0 && ReadUnsigned(value) == 0; break; // an empty element means the default, which is "on"
                 case 0x86 when size <= 64: entry.Codec = System.Text.Encoding.ASCII.GetString(value).TrimEnd('\0'); break;
                 case 0x63A2 when size <= 4096: entry.Setup = value.ToArray(); break;
                 case 0x6D80: entry.Encoded = true; break;

@@ -53,7 +53,7 @@ internal static class Flac
         for (; at <= end; at++)
         {
             if (at == tag && open && (block.Sum == 0 || (doubted && doubt.Sum == 0))) end = tag;
-            if (at == end || (data[at] == 0xFF && ReadBlock(data[at..end], info, out _, out _, out _)))
+            if (at == end || (data[at] == 0xFF && ReadBlock(data[at..end], info.Channels, out _, out _, out _)))
             {
                 var whole = open && block.Sum == 0;
                 if (whole || (doubted && doubt.Sum == 0))
@@ -66,7 +66,7 @@ internal static class Flac
                     (open, doubted) = (false, false);
                 }
                 if (at == end) break;
-                ReadBlock(data[at..end], info, out var number, out var size, out var variable);
+                ReadBlock(data[at..end], info.Channels, out var number, out var size, out var variable);
                 var begun = new Block { Start = at, Size = size, Number = number, Next = number + (variable ? size : 1) };
                 if (open) (doubt, doubted) = (begun, true);
                 else (block, open) = (begun, true);
@@ -98,7 +98,10 @@ internal static class Flac
         return table;
     }
 
-    private static bool ReadBlock(ReadOnlySpan<byte> data, StreamInfo info, out long number, out int size, out bool variable)
+    /// <summary>How many frames the block that begins here holds, or zero when there is none.</summary>
+    public static int Frames(ReadOnlySpan<byte> block, int channels) => ReadBlock(block, channels, out _, out var size, out _) ? size : 0;
+
+    private static bool ReadBlock(ReadOnlySpan<byte> data, int channels, out long number, out int size, out bool variable)
     {
         (number, size, variable) = (0, 0, false);
         if (data.Length < 6 || (data[1] & 0xFE) != 0xF8) return false;
@@ -106,7 +109,7 @@ internal static class Flac
         var (sizeCode, rateCode) = (data[2] >> 4, data[2] & 15);
         var (channelCode, bitsCode) = (data[3] >> 4, data[3] >> 1 & 7);
         if (sizeCode == 0 || rateCode == 15 || channelCode > 10 || bitsCode == 3 || (data[3] & 1) != 0) return false;
-        if ((channelCode < 8 ? channelCode + 1 : 2) != info.Channels) return false;
+        if ((channelCode < 8 ? channelCode + 1 : 2) != channels) return false;
         // The number is written like a UTF-8 character of up to seven bytes.
         var at = 4;
         int first = data[at++];

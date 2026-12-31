@@ -26,6 +26,8 @@ internal static class Mp4
         public double Missing;         // seconds of the packets that had to be left out, about
         public long Fragment;          // number of the last one
         public bool Alone;             // whether there is no other track, so that every fragment has to be ours
+        public bool Skipped;           // whether the numbers of fragments left one out since the last of ours
+        public double Behind;          // seconds by which the packets were behind the clock of the file at the last fragment
         public bool Lost;              // whether a fragment is missing or broken, and nobody knows how long it was
         public double Timed;           // how far the packets go by the clock of the file, as long as it says so
         public double Drift;           // the most seconds by which that clock was ahead of the packets or behind them, infinity when it stopped
@@ -66,6 +68,7 @@ internal static class Mp4
                 var about = Find(body, "mfhd"u8.Tag);
                 var number = about.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(about[4..]) : -1L;
                 state.Lost |= number < 0 || (number > state.Fragment + 1 && (state.Fragment > 0 || !BeginsAtZero(body)));
+                state.Skipped |= state.Fragment > 0 && number > state.Fragment + 1;
                 state.Fragment = number;
                 var count = state.Count;
                 if (!ReadFragment(body, at, data, state, track)) return;
@@ -419,12 +422,18 @@ internal static class Mp4
         var kind = bits.Kind();
         rate = output = bits.Rate();
         channels = bits.Take(4);
-        if (kind is 5 or 29)
+        var doubled = kind is 5 or 29;
+        if (doubled)
         {
             output = bits.Rate();
             kind = bits.Kind();
         }
         var shortFrames = bits.Take(1) == 1;                  // 960 instead of 1024
+        if (bits.Take(1) == 1) bits.Take(14);                 // delay of a coder below this one
+        bits.Take(1);
+        if (channels == 0) channels = bits.Program();
+        // HE-AAC can also be noted behind all this, where old players do not look (1.6.5).
+        if (!doubled && bits.Take(11) == 0x2B7 && bits.Take(5) == 5 && bits.Take(1) == 1 && bits.Rate() is var other && other >= rate) output = other;
         return kind == 2 && !shortFrames && channels is 1 or 2 && rate is >= 8_000 and <= 48_000 && output is >= 7_000 and <= 96_000;
     }
 
@@ -443,6 +452,22 @@ internal static class Mp4
 
         public int Kind() => Take(5) is var kind && kind == 31 ? 32 + Take(6) : kind;
 
+        /// <summary>The channels listed one by one (4.4.1.1). Returns how many there are.</summary>
+        public int Program()
+        {
+            Take(10); // number, kind of AAC and rate
+            var pairs = Take(4) + Take(4) + Take(4); // in front, at the sides and behind; each is one channel or two
+            var (low, data, coupled) = (Take(2), Take(3), Take(4));
+            for (var i = 0; i < 2; i++) if (Take(1) == 1) Take(4);
+            if (Take(1) == 1) Take(3);
+            var count = low;
+            for (; pairs > 0; pairs--) { count += 1 + Take(1); Take(4); }
+            Take(4 * low + 4 * data + 5 * coupled);
+            _at = _at + 7 & ~7;
+            Take(8 * Take(8)); // a comment
+            return count;
+        }
+
         public int Rate() => Take(4) is var code && code == 15 ? Take(24) : code < Rates.Length ? Rates[code] : 0;
     }
 
@@ -450,13 +475,15 @@ internal static class Mp4
     private static void ReadTable(ReadOnlySpan<byte> table, ReadOnlySpan<byte> data, State state, Track track)
     {
         var sizes = Find(table, "stsz"u8.Tag);
+        var bits = 32; // of one size
+        if (sizes.IsEmpty && (sizes = Find(table, "stz2"u8.Tag)).Length >= 12 && (bits = sizes[7]) is not (4 or 8 or 16)) return;
         var groups = Find(table, "stsc"u8.Tag);
         var places = Find(table, "stco"u8.Tag);
         var wide = places.IsEmpty;
         if (wide) places = Find(table, "co64"u8.Tag);
         if (sizes.Length < 12 || groups.Length < 8 || places.Length < 8) return; // normal in a fragmented file
-        long same = BinaryPrimitives.ReadUInt32BigEndian(sizes[4..]), left = BinaryPrimitives.ReadUInt32BigEndian(sizes[8..]);
-        if (same == 0 && left > (sizes.Length - 12) / 4) (left, track.Complete) = ((sizes.Length - 12) / 4, false);
+        long same = bits == 32 ? BinaryPrimitives.ReadUInt32BigEndian(sizes[4..]) : 0, left = BinaryPrimitives.ReadUInt32BigEndian(sizes[8..]);
+        if (same == 0 && left > (sizes.Length - 12) * 8L / bits) (left, track.Complete) = ((sizes.Length - 12) * 8L / bits, false);
         var step = wide ? 8 : 4;
         long placeCount = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(places[4..]), (places.Length - 8) / step);
         long groupCount = Math.Min(BinaryPrimitives.ReadUInt32BigEndian(groups[4..]), (groups.Length - 8) / 12);
@@ -475,7 +502,14 @@ internal static class Mp4
             var offset = wide ? BinaryPrimitives.ReadInt64BigEndian(places[(8 + place * 8)..]) : BinaryPrimitives.ReadUInt32BigEndian(places[(8 + place * 4)..]);
             for (var i = 0L; i < each && left > 0; i++, left--)
             {
-                var size = same != 0 ? same : BinaryPrimitives.ReadUInt32BigEndian(sizes[(12 + index++ * 4)..]);
+                var size = same != 0 ? same : bits switch
+                {
+                    4 => sizes[12 + index / 2] >> (index % 2 == 0 ? 4 : 0) & 15,
+                    8 => sizes[12 + index],
+                    16 => BinaryPrimitives.ReadUInt16BigEndian(sizes[(12 + index * 2)..]),
+                    _ => BinaryPrimitives.ReadUInt32BigEndian(sizes[(12 + index * 4)..]),
+                };
+                index++;
                 // When this packet begins, by the table and by the packets before it.
                 state.Drift = Math.Max(state.Drift, Math.Abs(state.Timed - track.Seconds - state.Missing));
                 for (; more == 0 && 16 + entry * 8 <= times.Length; entry++)
@@ -523,6 +557,9 @@ internal static class Mp4
                 var begin = (time[0] == 1 ? BinaryPrimitives.ReadUInt64BigEndian(time[4..]) : BinaryPrimitives.ReadUInt32BigEndian(time[4..])) / (double)Math.Max(1, state.Scale);
                 state.Drift = Math.Max(state.Drift, Math.Abs(begin - before));
                 state.Timed = Math.Max(state.Timed, begin);
+                // A number and time left out together are a lost fragment. Time alone is left out when somebody pauses, a number when a track is removed.
+                if (state.Skipped && begin - before > state.Behind + 0.1) track.Complete = false;
+                (state.Skipped, state.Behind) = (false, begin - before);
             }
             if (!ReadRuns(box, origin, usual, own, data, state, track)) return false;
             state.Timed += track.Seconds + state.Missing - before;

@@ -102,12 +102,16 @@ public sealed class ContainerTests
         Assert.InRange(info.Duration.TotalSeconds, 4.9, 5.1);
     }
 
-    [Theory, InlineData("firefox.ogg", 5.004, 0.03), InlineData("tone-vorbis.ogg", 3, 1.6)]
-    public void A_piece_of_a_long_stream_is_as_long_as_the_piece(string name, double seconds, double less)
+    [Theory, InlineData("firefox.ogg", 5.004, 0.03, 1_000_000_000), InlineData("tone-vorbis.ogg", 3, 1.6, 1_000_000_000), InlineData("tone-vorbis.ogg", 3, 1.6, 480_000),
+     InlineData("tone-flac.ogg", 3.002, 0, 1), InlineData("tone-flac.ogg", 3.002, 0, 160_000), InlineData("tone-flac.ogg", 3.002, 0, 1_000_000_000)]
+    public void A_piece_of_a_long_stream_is_as_long_as_the_piece(string name, double seconds, double less, int later)
     {
-        var file = Positions(Samples.File(name), (position, _) => position > 0 ? position + 1_000_000_000 : position);
+        var file = Positions(Samples.File(name), (position, _) => position > 0 ? position + later : position);
         Assert.True(RecordingInfo.TryRead(file, out var info));
-        Assert.InRange(info.Duration.TotalSeconds, seconds - less, seconds + 0.03);
+        Assert.InRange(info.Duration.TotalSeconds, seconds - less - 0.0001, seconds + (less > 0 ? 0.03 : 0.0001));
+        var (piece, whole) = (RecordingTests.Done(file), RecordingTests.Done(Samples.File(name)));
+        Assert.True(piece.Complete);
+        Assert.Equal(whole.Bytes, piece.Bytes);
     }
 
     [Fact]
